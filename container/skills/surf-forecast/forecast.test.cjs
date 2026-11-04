@@ -30,6 +30,16 @@ function flatTide(v) {
   const tidePoints = Array.from({ length: 25 }, (_, h) => ({ h, v }));
   return { ...sources.tides, tidePoints, sunrise: { h: 6, t: '06:00' } };
 }
+// The same day with one wind all morning: `kmh` is a number, or one per hour 5:00–9:00.
+function steadyWind(fromDeg, kmh) {
+  const hourly = { ...sources.wind.hourly };
+  hourly.wind_direction_10m = hourly.wind_direction_10m.map(() => fromDeg);
+  hourly.wind_speed_10m = hourly.time.map((t) => {
+    const h = Number(t.slice(11, 13));
+    return Array.isArray(kmh) ? (kmh[h - 5] ?? kmh[kmh.length - 1]) : kmh;
+  });
+  return { ...sources.wind, hourly };
+}
 function swell(height, period) {
   const hourly = { ...sources.marine.hourly };
   hourly.wave_height = hourly.wave_height.map(() => height);
@@ -167,6 +177,30 @@ test('the date: today before 08:00 local, tomorrow from 08:00', () => {
   assert.equal(pickDate(new Date('2026-10-06T00:30:00Z'), 'Asia/Makassar'), '2026-10-07');
   // 2026-10-04 13:30 UTC = 21:30 in Bali: the request that started all this.
   assert.equal(pickDate(new Date('2026-10-04T13:30:00Z'), 'Asia/Makassar'), '2026-10-05');
+});
+
+test('light wind from any side keeps the window; 10 km/h and up onshore or cross-shore closes it', () => {
+  // Canggu faces west (270°): 250° is onshore, 0° (N) blows along the shore.
+  const light = forecastAt(CANGGU_CENTRE, { wind: steadyWind(250, 5) });
+  assert.equal(light.params.footer, 'окно 06:00–09:00');
+  assert.equal(light.params.waveFooter, 'период 11 с  ·  W слабый всё утро');
+  assert.deepEqual(light.params.windOffshore, [true, true, true, true, true]);
+
+  const onshore = forecastAt(CANGGU_CENTRE, { wind: steadyWind(250, 10) });
+  assert.equal(onshore.params.footer, 'окна нет');
+  assert.equal(onshore.params.waveFooter, 'период 11 с  ·  W оншор');
+  assert.deepEqual(onshore.params.windOffshore, [false, false, false, false, false]);
+
+  const cross = forecastAt(CANGGU_CENTRE, { wind: steadyWind(0, 20) });
+  assert.equal(cross.params.footer, 'окна нет');
+  assert.equal(cross.params.waveFooter, 'период 11 с  ·  N кросс');
+});
+
+test('a light morning that turns onshore: the window ends with the calm', () => {
+  const f = forecastAt(CANGGU_CENTRE, { wind: steadyWind(250, [4, 6, 8, 15, 18]) });
+  assert.equal(f.params.footer, 'окно 06:00–07:50'); // 10-minute steps; 08:00 is already onshore
+  assert.equal(f.params.waveFooter, 'период 11 с  ·  W слабый до 08:00');
+  assert.match(f.summary, /ветер W слабый до 08:00/);
 });
 
 test('wind: the skill’s compass table and the 67.5° offshore cone', () => {

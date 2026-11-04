@@ -34,7 +34,9 @@
  *
  * Rules — the skill's §2 made exact, tide bands from the owner's spot notes:
  * - Surfable window: the area's window_hours, starting no earlier than sunrise.
- * - Wind is offshore when it blows from within 67.5° of shore_facing_deg + 180.
+ * - Wind is offshore when it blows from within 67.5° of shore_facing_deg + 180,
+ *   onshore from within 67.5° of shore_facing_deg, cross-shore in between.
+ *   Under 10 km/h it is light: it leaves the water glassy from any side.
  * - Tide, per spot: inside [lo, hi] (hi may be null) for at least 30 minutes
  *   of the window → ok; else below lo but not below lo − 0.5 → yellow, lower
  *   → red; above hi, or in range only briefly → yellow. A beach break is
@@ -43,7 +45,7 @@
  * - Wave height at mid-window: ≥ min_swell_m ok; ≥ 0.5 m → yellow; less → red;
  *   above an optional max_swell_m → yellow.
  * - A spot is red on any red or on two yellows, yellow on one, green otherwise.
- * - Best window: the longest stretch with offshore wind and the tide in range
+ * - Best window: the longest stretch with offshore or light wind and the tide in range
  *   for at least one shown spot that isn't red.
  */
 'use strict';
@@ -72,6 +74,7 @@ const MONTHS = [
 const COMPASS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
 const STEP_H = 10 / 60; // the window is scanned in 10-minute steps
 const MIN_TIDE_SPAN_H = 0.5; // in range for less than this is no session
+const LIGHT_WIND_KMH = 10; // below this the wind doesn't spoil the surface, whatever its side
 const RANK = { green: 0, yellow: 1, red: 2 };
 
 const round1 = (x) => Math.round(x * 10) / 10;
@@ -92,6 +95,13 @@ function isOffshore(windFromDeg, shoreFacingDeg) {
   const offshoreFrom = (shoreFacingDeg + 180) % 360;
   const diff = Math.abs(((windFromDeg - offshoreFrom + 540) % 360) - 180);
   return diff <= 67.5;
+}
+
+/** 'off' | 'on' | 'cross': offshore, onshore (within 67.5° of where the shore faces), or along the shore. */
+function windSide(windFromDeg, shoreFacingDeg) {
+  if (isOffshore(windFromDeg, shoreFacingDeg)) return 'off';
+  const diff = Math.abs(((windFromDeg - shoreFacingDeg + 540) % 360) - 180);
+  return diff <= 67.5 ? 'on' : 'cross';
 }
 
 /** Great-circle distance in km. */
@@ -259,8 +269,11 @@ function buildForecast({ area, spots, date, marine, wind, tides }) {
     return p.v;
   };
   const dirs = hours.map((h) => at(windDir, h));
-  const offshore = dirs.map((d) => isOffshore(d, area.shore_facing_deg));
-  const offshoreAt = (h) => offshore[Math.min(hours.length - 1, Math.max(0, Math.floor(h) - w0))];
+  const sides = dirs.map((d) => windSide(d, area.shore_facing_deg));
+  const light = hours.map((h) => at(windSpeed, h) < LIGHT_WIND_KMH);
+  // The hour's wind leaves the surface clean: offshore, or too light to matter.
+  const windOk = sides.map((s, i) => s === 'off' || light[i]);
+  const windOkAt = (h) => windOk[Math.min(hours.length - 1, Math.max(0, Math.floor(h) - w0))];
 
   // Rate every spot in reach; the canvas holds three cards, so show the best
   // three — a better colour first, the nearer within a colour.
@@ -271,14 +284,23 @@ function buildForecast({ area, spots, date, marine, wind, tides }) {
   const rated = ranked.filter((r) => r.rating !== 'red').slice(0, 3);
   const others = ranked.filter((r) => !rated.includes(r));
 
-  const best = longestRun(window.grid, (h) => offshoreAt(h) && rated.some((r) => r.rating !== 'red' && r.tideOk(h)));
+  const best = longestRun(window.grid, (h) => windOkAt(h) && rated.some((r) => r.rating !== 'red' && r.tideOk(h)));
 
   const labels = [...new Set(dirs.map(compass))].join('/');
+  const okHours = hours.map((_, i) => i).filter((i) => windOk[i]);
+  const badHours = hours.map((_, i) => i).filter((i) => !windOk[i]);
+  // What the clean hours are, and what spoils the rest.
+  const okName = okHours.every((i) => sides[i] === 'off')
+    ? 'оффшор'
+    : okHours.every((i) => light[i])
+      ? 'слабый'
+      : 'оффшор или слабый';
+  const badName = [...new Set(badHours.map((i) => (sides[i] === 'on' ? 'оншор' : 'кросс')))].join('/');
   let windState;
-  if (offshore.every(Boolean)) windState = 'оффшор всё утро';
-  else if (!offshore.some(Boolean)) windState = 'оншор';
-  else if (offshore[0]) windState = `оффшор до ${hhmm(hours[offshore.indexOf(false)])}`;
-  else if (offshore[offshore.length - 1]) windState = `оффшор с ${hhmm(hours[offshore.indexOf(true)])}`;
+  if (!badHours.length) windState = `${okName} всё утро`;
+  else if (!okHours.length) windState = badName;
+  else if (windOk[0]) windState = `${okName} до ${hhmm(hours[windOk.indexOf(false)])}`;
+  else if (windOk[windOk.length - 1]) windState = `${okName} с ${hhmm(hours[windOk.indexOf(true)])}`;
   else windState = 'ветер переменный';
 
   const [, mm, dd] = date.split('-').map(Number);
@@ -293,7 +315,8 @@ function buildForecast({ area, spots, date, marine, wind, tides }) {
     waveH: hours.map((h) => round2(at(waveH, h))),
     windSpeed: hours.map((h) => Math.round(at(windSpeed, h))),
     windDir: dirs.map(compass),
-    windOffshore: offshore,
+    // render.cjs paints these hours green: offshore or light, the wind that doesn't spoil the surface.
+    windOffshore: windOk,
     waveFooter: `период ${Math.round(period)} с  ·  ${labels} ${windState}`,
     spots: rated.map(({ spot, rating, note }) => ({
       name: spot.name,
