@@ -230,7 +230,11 @@ struct MarkdownText: View {
         .tint(Theme.accent)
         .padding(.horizontal, Theme.scaled(10))
         .padding(.vertical, Theme.scaled(6))
-        .frame(minWidth: Theme.scaled(64), alignment: .leading)
+        // Fill the whole column, not just this cell's text: the column line
+        // below hangs off the cell's right edge and the row tint is drawn per
+        // cell, so a cell only as wide as its text put the line somewhere
+        // else in every row and cut the tint short (Scrooge 2026-11-05).
+        .frame(minWidth: Theme.scaled(64), maxWidth: .infinity, alignment: .leading)
         .frame(maxHeight: .infinity, alignment: .leading)
         .overlay(alignment: .trailing) {
             if !isLastCol {

@@ -31,6 +31,21 @@ final class MessageRowLayoutTests: XCTestCase {
                                          name: "payne-2026-10-09")
     }
 
+    /// A table's column line runs unbroken from the top of the table to the
+    /// bottom. It used to hang off the right edge of each cell, and a cell was
+    /// only as wide as its own text, so the line jumped from row to row and the
+    /// header's tint stopped short of the edge (Scrooge 2026-11-05).
+    func test_scroogeTable_columnLineRunsUnbrokenTopToBottom() throws {
+        let rendered = try renderView(MarkdownText(Self.scroogeTaxTable, fontSize: 14)
+                                        .padding(.horizontal, 8),
+                                      width: 364)
+        let lines = verticalLines(rendered.pixels)
+        if lines.count != 3 { add(rendered.image, "scrooge-table") }
+        XCTAssertEqual(lines.count, 3,
+                       "expected two table borders and one column line running top to bottom, "
+                       + "found lines at x = \(lines) px")
+    }
+
     // MARK: - Harness
 
     private func assertBottomMatchesLastBlock(full: String, lastBlock: String, name: String,
@@ -66,7 +81,12 @@ final class MessageRowLayoutTests: XCTestCase {
                                   content: .text(text),
                                   timestamp: Date(timeIntervalSince1970: 1_793_800_000),
                                   agentId: "scrooge")
-        let host = UIHostingController(rootView: MessageRow(message: message, isLast: true))
+        return try renderView(MessageRow(message: message, isLast: true), width: width)
+    }
+
+    /// Lays `view` out at `width` and exactly its measured height, then renders it.
+    private func renderView<V: View>(_ view: V, width: CGFloat) throws -> Rendered {
+        let host = UIHostingController(rootView: view)
         host.safeAreaRegions = []
         host.view.backgroundColor = .clear
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
@@ -121,6 +141,25 @@ final class MessageRowLayoutTests: XCTestCase {
         return best
     }
 
+    /// x (px) of the thin vertical lines that run through at least 60% as many
+    /// pixel rows as the longest one: borders and column lines — not glyph
+    /// stems, and not the row-high stubs of a line that jumps between rows.
+    private func verticalLines(_ p: Pixels) -> [Int] {
+        var coverage = [Int](repeating: 0, count: p.width)
+        for y in 0..<p.height {
+            for x in 3..<(p.width - 3) where p.isThinVerticalLine(x: x, y: y) { coverage[x] += 1 }
+        }
+        guard let longest = coverage.max(), longest > 0 else { return [] }
+        let strong = coverage.indices.filter { Double(coverage[$0]) >= 0.6 * Double(longest) }
+        var lines: [Int] = []
+        var last: Int?
+        for x in strong {
+            if let last, x - last <= 3 {} else { lines.append(x) }
+            last = x
+        }
+        return lines
+    }
+
     private func add(_ image: UIImage, _ name: String) {
         let a = XCTAttachment(image: image)
         a.name = name
@@ -135,13 +174,7 @@ final class MessageRowLayoutTests: XCTestCase {
     static let scroogeTaxReply = """
     Сергей, за октябрь ИП должен государству ₾259.85. Платить и подавать декларацию надо **до 15 ноября**. Это 10 дней, не тяни.
 
-    | Налог ИП (Грузия) | 2026-10 |
-    |---|---|
-    | Оборот за месяц | £7,475 → ₾25,985 |
-    | Накопительно с начала года | ₾154,084 |
-    | Налог за месяц | ₾259.85 |
-    | Использовано из 500k | 30.82% |
-    | Задекларировать до | 2026-11-15 |
+    \(scroogeTaxTable)
 
     - Курс Нацбанка Грузии на 23 октября: 3.4762.
     - Платёж один: Anna Money, «Service fees October 2026».
@@ -149,6 +182,16 @@ final class MessageRowLayoutTests: XCTestCase {
     - НДС тебя не касается: услуги иностранному клиенту, порог 100k не затрагивается.
 
     \(scroogeTaxReplyLastBlock)
+    """
+
+    static let scroogeTaxTable = """
+    | Налог ИП (Грузия) | 2026-10 |
+    |---|---|
+    | Оборот за месяц | £7,475 → ₾25,985 |
+    | Накопительно с начала года | ₾154,084 |
+    | Налог за месяц | ₾259.85 |
+    | Использовано из 500k | 30.82% |
+    | Задекларировать до | 2026-11-15 |
     """
 
     static let scroogeTaxReplyLastBlock = """
@@ -197,6 +240,17 @@ private struct Pixels {
         width = w
         height = h
         bytes = buf
+    }
+
+    /// A pixel brighter than both neighbours 3 px left and right by at least
+    /// 6 of 255 in some channel: part of a line at most a few pixels wide. The
+    /// edge of a filled area matches one of its neighbours, so it never counts.
+    func isThinVerticalLine(x: Int, y: Int) -> Bool {
+        let i = (y * width + x) * 4, l = i - 12, r = i + 12
+        for c in 0..<4 where min(Int(bytes[i + c]) - Int(bytes[l + c]), Int(bytes[i + c]) - Int(bytes[r + c])) >= 6 {
+            return true
+        }
+        return false
     }
 
     /// Rows count from the top. Differs = any channel off by more than 48 of
