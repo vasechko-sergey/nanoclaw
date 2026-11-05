@@ -16,61 +16,77 @@ struct MarkdownText: View {
         let parts = Self.parseBlocks(text)
         VStack(alignment: .leading, spacing: Theme.scaled(6)) {
             ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
-                switch part {
-                case .text(let content):
-                    if !content.isEmpty {
-                        inlineMarkdown(content)
+                // Every block takes exactly the height its content needs. The
+                // chat cell lays a message out at a fixed height (the one it
+                // measured), and a VStack given a fixed height re-divides it:
+                // equal shares of what is left, least stretchy child first. A
+                // block that is small but stretchy (a table: its cells fill
+                // their row) or big but stiff (a list: a line per item at the
+                // least) then gets less than it needs and its text ends in «…»
+                // — list items (Payne 2026-10-09), the closing paragraph under
+                // a table (Scrooge 2026-11-05). Rigid blocks leave nothing to
+                // re-divide. Guarded by `MessageRowLayoutTests`.
+                block(part)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func block(_ part: Block) -> some View {
+        switch part {
+        case .text(let content):
+            if !content.isEmpty {
+                inlineMarkdown(content)
+            }
+        case .code(let code, let language):
+            CodeBlockView(code: code, language: language)
+        case .heading(let content, let level):
+            inlineMarkdown(content)
+                .font(.system(size: headingSize(level), weight: .semibold))
+                .padding(.top, level == 1 ? Theme.scaled(4) : 0)
+        case .rule:
+            Rectangle()
+                .frame(height: 0.5)
+                .foregroundStyle(Theme.surfaceBorder)
+                .padding(.vertical, Theme.scaled(2))
+        case .bulletList(let items):
+            VStack(alignment: .leading, spacing: Theme.scaled(3)) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    HStack(alignment: .top, spacing: Theme.scaled(6)) {
+                        Text("•")
+                            .font(.system(size: fontSize))
+                            .foregroundStyle(Theme.accent)
+                            .frame(minWidth: Theme.scaled(10))
+                            .fixedSize()
+                        listItemText(item)
                     }
-                case .code(let code, let language):
-                    CodeBlockView(code: code, language: language)
-                case .heading(let content, let level):
-                    inlineMarkdown(content)
-                        .font(.system(size: headingSize(level), weight: .semibold))
-                        .padding(.top, level == 1 ? Theme.scaled(4) : 0)
-                case .rule:
-                    Rectangle()
-                        .frame(height: 0.5)
-                        .foregroundStyle(Theme.surfaceBorder)
-                        .padding(.vertical, Theme.scaled(2))
-                case .bulletList(let items):
-                    VStack(alignment: .leading, spacing: Theme.scaled(3)) {
-                        ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                            HStack(alignment: .top, spacing: Theme.scaled(6)) {
-                                Text("•")
-                                    .font(.system(size: fontSize))
-                                    .foregroundStyle(Theme.accent)
-                                    .frame(minWidth: Theme.scaled(10))
-                                    .fixedSize()
-                                listItemText(item)
-                            }
-                        }
-                    }
-                case .orderedList(let items):
-                    VStack(alignment: .leading, spacing: Theme.scaled(3)) {
-                        ForEach(Array(items.enumerated()), id: \.offset) { i, item in
-                            HStack(alignment: .top, spacing: Theme.scaled(6)) {
-                                Text("\(i + 1).")
-                                    .font(.system(size: fontSize))
-                                    .foregroundStyle(Theme.accent)
-                                    .frame(minWidth: Theme.scaled(18), alignment: .trailing)
-                                    .fixedSize()
-                                listItemText(item)
-                            }
-                        }
-                    }
-                case .blockquote(let content):
-                    HStack(alignment: .top, spacing: Theme.scaled(10)) {
-                        RoundedRectangle(cornerRadius: 1)
-                            .fill(Theme.accentMedium)
-                            .frame(width: 2)
-                        listItemText(content)
-                            .foregroundStyle(Theme.textPrimary.opacity(0.7))
-                    }
-                    .padding(.leading, Theme.scaled(2))
-                case .table(let rows):
-                    tableView(rows)
                 }
             }
+        case .orderedList(let items):
+            VStack(alignment: .leading, spacing: Theme.scaled(3)) {
+                ForEach(Array(items.enumerated()), id: \.offset) { i, item in
+                    HStack(alignment: .top, spacing: Theme.scaled(6)) {
+                        Text("\(i + 1).")
+                            .font(.system(size: fontSize))
+                            .foregroundStyle(Theme.accent)
+                            .frame(minWidth: Theme.scaled(18), alignment: .trailing)
+                            .fixedSize()
+                        listItemText(item)
+                    }
+                }
+            }
+        case .blockquote(let content):
+            HStack(alignment: .top, spacing: Theme.scaled(10)) {
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(Theme.accentMedium)
+                    .frame(width: 2)
+                listItemText(content)
+                    .foregroundStyle(Theme.textPrimary.opacity(0.7))
+            }
+            .padding(.leading, Theme.scaled(2))
+        case .table(let rows):
+            tableView(rows)
         }
     }
 
@@ -88,14 +104,9 @@ struct MarkdownText: View {
         }
     }
 
-    /// Text beside a list marker or a quote bar. In the chat list's self-sizing
-    /// cells such text came out a line or two short and ended in «…» (a Payne
-    /// reply 2026-10-09: "Грудь и с…"); paragraphs, outside an HStack, never
-    /// did. It always takes the full height its lines need, and the full width
-    /// left beside the marker.
+    /// Text beside a list marker or a quote bar: the full width left beside it.
     private func listItemText(_ content: String) -> some View {
         inlineMarkdown(content)
-            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 

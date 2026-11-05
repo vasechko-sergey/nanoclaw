@@ -98,6 +98,7 @@
 		699907BA215423494BD29F45 /* AttachmentMigrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05ACC337A0C4A86AD116625D /* AttachmentMigrationTests.swift */; };
 		6BD8BD731DAE7716200AB081 /* ExerciseImageResolutionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BD57890E93CD3E983A52DE5 /* ExerciseImageResolutionTests.swift */; };
 		6C12B47D35E55D7E04E09F4A /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F4B9D1F796C301C15ED1A3D /* AppSettings.swift */; };
+		6C318050D0C837E43BE06396 /* MessageRowLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9C6C6B8CF39E8F7F85D5AB9 /* MessageRowLayoutTests.swift */; };
 		6D8495EB5E5BBEC56CF69D29 /* StoredAttachment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D4FF344A7F45A86D8241127 /* StoredAttachment.swift */; };
 		6F27F3D167A5904FA7857EA0 /* ActiveWorkoutStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35307970324ED519DB5D464E /* ActiveWorkoutStoreTests.swift */; };
 		71563F3FE9AB291D623066B4 /* HappyPathE2ETests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2AD0E7B1A84B042B9178B51D /* HappyPathE2ETests.swift */; };
@@ -403,6 +404,7 @@
 		B7AD4257FEF8E2B0DDBFA065 /* WebSocketClientV2Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebSocketClientV2Tests.swift; sourceTree = "<group>"; };
 		B89708E4E59AE056D27564C3 /* JarvisWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = JarvisWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B96E436D6515176678E69E81 /* SurfImageBubbleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SurfImageBubbleTests.swift; sourceTree = "<group>"; };
+		B9C6C6B8CF39E8F7F85D5AB9 /* MessageRowLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageRowLayoutTests.swift; sourceTree = "<group>"; };
 		BC64D6340917C38B04005455 /* SetLogQueueTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetLogQueueTests.swift; sourceTree = "<group>"; };
 		BC8AA1266F068858AEA1D784 /* SchemaV3MigrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SchemaV3MigrationTests.swift; sourceTree = "<group>"; };
 		BCD520F14145C721CB957282 /* ChatImageStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatImageStore.swift; sourceTree = "<group>"; };
@@ -644,6 +646,7 @@
 				5CCB707636F2B2A030B31229 /* MessageFeedbackTests.swift */,
 				834E333F228FB23CEB38FB63 /* MessageMappingTests.swift */,
 				BE6005C35E95197C886F0DDA /* MessageOrderingTests.swift */,
+				B9C6C6B8CF39E8F7F85D5AB9 /* MessageRowLayoutTests.swift */,
 				A8DC2C6F28E57760BA8AB3FB /* NotificationCategoriesTests.swift */,
 				95313AA88BC90EB29D9840E9 /* NotificationGatingTests.swift */,
 				DA9F0E05EDBF7FC722A11D56 /* NotificationReplySenderTests.swift */,
@@ -1147,6 +1150,7 @@
 				FBC44B7531D8D37FF50594E8 /* MessageFeedbackTests.swift in Sources */,
 				44C86F549EEFDBA9707EDAF3 /* MessageMappingTests.swift in Sources */,
 				AFB2633AA962239F6E7381CE /* MessageOrderingTests.swift in Sources */,
+				6C318050D0C837E43BE06396 /* MessageRowLayoutTests.swift in Sources */,
 				0AD669A06FFCF065991D9126 /* NotificationCategoriesTests.swift in Sources */,
 				524734853743667AD66E9392 /* NotificationGatingTests.swift in Sources */,
 				CB4BED062CCC0B06F7DBDDE3 /* NotificationReplySenderTests.swift in Sources */,
@@ -1243,7 +1247,7 @@
 				CODE_SIGN_ENTITLEMENTS = JarvisApp.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 131;
+				CURRENT_PROJECT_VERSION = 132;
 				DEVELOPMENT_TEAM = 24Z6S27D7U;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				INFOPLIST_FILE = Info.plist;
@@ -1252,7 +1256,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.44.2;
+				MARKETING_VERSION = 1.44.3;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.vasechko.jarvis;
 				PRODUCT_NAME = Jarvis;
 				SDKROOT = iphoneos;
@@ -1489,7 +1493,7 @@
 				CODE_SIGN_ENTITLEMENTS = JarvisApp.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 131;
+				CURRENT_PROJECT_VERSION = 132;
 				DEVELOPMENT_TEAM = 24Z6S27D7U;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				INFOPLIST_FILE = Info.plist;
@@ -1498,7 +1502,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.44.2;
+				MARKETING_VERSION = 1.44.3;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.vasechko.jarvis;
 				PRODUCT_NAME = Jarvis;
 				SDKROOT = iphoneos;
