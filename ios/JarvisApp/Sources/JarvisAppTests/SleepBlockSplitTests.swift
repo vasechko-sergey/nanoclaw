@@ -108,7 +108,7 @@ final class SleepBlockSplitTests: XCTestCase {
 
     // MARK: - end to end
 
-    func testNapNoLongerBecomesTheNightsOnset() {
+    func testNapNoLongerBecomesTheNightsOnset() throws {
         let dayStart = cal.date(from: DateComponents(year: 2026, month: 8, day: 10))!
         let samples = [
             iv(.asleepUnspecified, day: 9, 14, 39, 15, 52),          // 73 min nap
@@ -119,11 +119,11 @@ final class SleepBlockSplitTests: XCTestCase {
 
         // Onset is 23:17 on the 9th = −43 minutes from the 10th's midnight.
         // Before this change it was −560, taken from the nap.
-        XCTAssertEqual(r.stages.onsetMin, -43)
+        XCTAssertEqual(r.stages?.onsetMin, -43)
         XCTAssertEqual(r.napMin, 73)
         XCTAssertEqual(r.napCount, 1)
         // Night sleep only: 3h43m + 4h32m = 8h15m.
-        XCTAssertEqual(r.stages.sleepHours, 8.3, accuracy: 0.05)
+        XCTAssertEqual(try XCTUnwrap(r.stages).sleepHours, 8.3, accuracy: 0.05)
     }
 
     func testAPlainNightReportsNoNap() {
@@ -133,7 +133,60 @@ final class SleepBlockSplitTests: XCTestCase {
         ], dayStart: dayStart)
         XCTAssertEqual(r.napMin, 0)
         XCTAssertEqual(r.napCount, 0)
-        XCTAssertEqual(r.stages.onsetMin, -40)
+        XCTAssertEqual(r.stages?.onsetMin, -40)
+    }
+
+    // MARK: - a wake day with no night yet
+
+    /// 2026-11-13: the 05:41 upload, before the watch had handed the night over.
+    /// The wake day held only the 12th's afternoon nap (filed under the 13th by
+    /// the noon cutoff). It used to go out as `sleepHours: 0` with every stage 0,
+    /// and Greg's 08:45 card read «Сон 0ч», readiness 33 red.
+    private func nov(_ stage: HealthHistory.SleepStage,
+                     day: Int, _ h1: Int, _ m1: Int, toDay: Int? = nil, _ h2: Int, _ m2: Int) -> Input {
+        let s = cal.date(from: DateComponents(year: 2026, month: 11, day: day, hour: h1, minute: m1))!
+        let e = cal.date(from: DateComponents(year: 2026, month: 11, day: toDay ?? day, hour: h2, minute: m2))!
+        return Input(stage: stage.rawValue, start: s, end: e)
+    }
+
+    private var nap13: [Input] {[
+        nov(.inBed, day: 12, 15, 10, 16, 25),
+        nov(.asleepUnspecified, day: 12, 15, 15, 16, 17),   // 62 min
+    ]}
+
+    func testANapWithoutTheNightIsNoNightAtAll() {
+        let dayStart = cal.date(from: DateComponents(year: 2026, month: 11, day: 13))!
+        let r = HealthHistory.reduceSleepDay(nap13, dayStart: dayStart)
+        XCTAssertNil(r.stages, "no night yet is not a night of zero")
+        XCTAssertEqual(r.napMin, 62)
+        XCTAssertEqual(r.napCount, 1)
+    }
+
+    func testTheNightArrivingLaterFillsTheDayAndKeepsTheNap() throws {
+        let dayStart = cal.date(from: DateComponents(year: 2026, month: 11, day: 13))!
+        let r = HealthHistory.reduceSleepDay(nap13 + [
+            nov(.awake, day: 12, 22, 30, 22, 40),
+            nov(.asleepCore, day: 12, 22, 40, toDay: 13, 1, 30),
+            nov(.asleepDeep, day: 13, 1, 30, 2, 20),
+            nov(.asleepREM, day: 13, 2, 20, 3, 50),
+            nov(.asleepCore, day: 13, 3, 50, 5, 10),
+        ], dayStart: dayStart)
+        let night = try XCTUnwrap(r.stages)
+        XCTAssertEqual(night.sleepHours, 6.5, accuracy: 0.05)
+        XCTAssertEqual(night.onsetMin, -80)
+        XCTAssertEqual(r.napMin, 62)
+        XCTAssertEqual(r.napCount, 1)
+    }
+
+    func testABlockOfBedTimeWithoutSleepIsNoNight() {
+        // The phone's own in-bed record can land before the watch's staged sleep.
+        let dayStart = cal.date(from: DateComponents(year: 2026, month: 11, day: 13))!
+        let r = HealthHistory.reduceSleepDay([
+            nov(.inBed, day: 12, 22, 30, toDay: 13, 5, 15),
+            nov(.awake, day: 13, 5, 15, 5, 30),
+        ], dayStart: dayStart)
+        XCTAssertNil(r.stages)
+        XCTAssertEqual(r.napMin, 0)
     }
 }
 

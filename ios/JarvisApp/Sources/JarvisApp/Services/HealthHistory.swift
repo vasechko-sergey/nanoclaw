@@ -25,7 +25,10 @@ enum HealthHistory {
     }
 
     struct SleepDayResult: Equatable {
-        var stages: SleepStageResult
+        /// The night, or nil when the wake day holds no night sleep yet. Not a
+        /// zero night: a night nobody slept leaves no samples at all, so an empty
+        /// night is the watch not having handed it over — see `reduceSleepDay`.
+        var stages: SleepStageResult?
         var napMin: Int
         var napCount: Int
     }
@@ -108,14 +111,24 @@ enum HealthHistory {
     /// Pure: reduce a wake day's sleep to the NIGHT's stages plus whatever slept
     /// outside it. The night is the longest staged block; everything else — an
     /// unstaged block, or unstaged sleep riding inside the night's block — is a nap.
+    ///
+    /// A wake day with no night sleep in it reports `stages: nil`, never a night of
+    /// zero. The watch hands the night to the phone some time after waking, and an
+    /// upload before that sees only what is already there. On 2026-11-13 the 05:41
+    /// upload held just the 12th's afternoon nap (filed under the 13th by the noon
+    /// cutoff): the nap went out as `napMin` and the night as `sleepHours: 0`,
+    /// every stage 0. Greg's 08:45 card read «Сон 0ч», readiness 33 red; the
+    /// night arrived at 09:00 — 6.2 h, readiness 62. Absent, the host keeps
+    /// whatever night it already has and takes the real one when it comes.
     static func reduceSleepDay(_ samples: [SleepSampleInput], dayStart: Date) -> SleepDayResult {
         let blocks = splitSleepBlocks(samples)
         guard !blocks.isEmpty else {
-            return SleepDayResult(stages: bucketSleepStages([], dayStart: dayStart), napMin: 0, napCount: 0)
+            return SleepDayResult(stages: nil, napMin: 0, napCount: 0)
         }
         let staged = blocks.filter { isStagedBlock($0) }
-        // No staged block at all (watch off, or a day of pure naps): fall back to
-        // the longest block so the day is not silently emptied.
+        // No staged block at all (watch off, the night not synced yet, or a day of
+        // pure naps): the longest block stands in, and its unstaged sleep is split
+        // out as a nap below — so the sleep is counted, and the night is left empty.
         let candidates = staged.isEmpty ? blocks : staged
         let nightBlock = candidates.max(by: { blockMinutes($0) < blockMinutes($1) })!
 
@@ -130,7 +143,7 @@ enum HealthHistory {
             napCount += 1
         }
         return SleepDayResult(
-            stages: bucketSleepStages(runs.night, dayStart: dayStart),
+            stages: blockMinutes(runs.night) > 0 ? bucketSleepStages(runs.night, dayStart: dayStart) : nil,
             napMin: Int(napMin.rounded()), napCount: napCount
         )
     }
@@ -457,13 +470,16 @@ enum HealthHistory {
             for (k, samples) in byWakeDay {
                 let dayStart = cal.startOfDay(for: fmt.date(from: k) ?? start)
                 let d = HealthHistory.reduceSleepDay(samples, dayStart: dayStart)
-                let r = d.stages
                 mutate(k) {
-                    $0.deepMin = r.deepMin; $0.remMin = r.remMin
-                    $0.coreMin = r.coreMin; $0.awakeMin = r.awakeMin
-                    $0.sleepOnsetMin = r.onsetMin
-                    $0.sleepOnsetUtcMs = r.onsetUtcMs
-                    $0.sleepHours = r.sleepHours
+                    // No night yet: leave its fields out, so the host keeps what it
+                    // has instead of storing a night of zero (see reduceSleepDay).
+                    if let r = d.stages {
+                        $0.deepMin = r.deepMin; $0.remMin = r.remMin
+                        $0.coreMin = r.coreMin; $0.awakeMin = r.awakeMin
+                        $0.sleepOnsetMin = r.onsetMin
+                        $0.sleepOnsetUtcMs = r.onsetUtcMs
+                        $0.sleepHours = r.sleepHours
+                    }
                     $0.napMin = d.napMin
                     $0.napCount = d.napCount
                 }
