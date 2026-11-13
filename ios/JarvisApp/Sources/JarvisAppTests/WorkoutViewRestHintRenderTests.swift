@@ -11,6 +11,10 @@ import GRDB
 @MainActor
 final class WorkoutViewRestHintRenderTests: XCTestCase {
 
+    override func setUpWithError() throws {
+        try turnOnAccessibilityTree()
+    }
+
     private func texts(in root: NSObject) -> [String] {
         var out: [String] = []
         func walk(_ o: NSObject, depth: Int) {
