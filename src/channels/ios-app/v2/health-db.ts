@@ -148,6 +148,36 @@ export function pruneHealthIntervals(db: Database.Database, keepDays = 180): voi
   db.prepare(`DELETE FROM health_intervals WHERE date < date('now', ?)`).run(`-${keepDays} days`);
 }
 
+// The night's own fields — everything the phone derives from the main sleep
+// block. Naps (`napMin`/`napCount`) are not among them: they are their own block.
+const NIGHT_FIELDS = [
+  'sleepHours',
+  'deepMin',
+  'remMin',
+  'coreMin',
+  'awakeMin',
+  'sleepOnsetMin',
+  'sleepOnsetUtcMs',
+] as const;
+
+/**
+ * A night of zero sleep is not a measurement: it is the phone reporting a wake
+ * day whose night the watch has not handed over yet. iOS reduces the day's
+ * sleep to its longest block; when the only block is an unstaged nap, the nap
+ * is moved out as `napMin` and the night left empty — `sleepHours: 0`, every
+ * stage 0. A night nobody slept through leaves no sleep samples at all, so 0
+ * never stands for a real night.
+ *
+ * Measured 2026-11-13: the 05:41 upload carried the 12th's afternoon nap and no
+ * night; the 08:45 card read «Сон 0ч», readiness 33 red, energy 0, illness 100.
+ * The night arrived at 09:00 — 6.2 h, readiness 62. Stored as null, a later
+ * upload's real night fills it and an earlier real night survives the empty one
+ * (COALESCE below).
+ */
+export function hasEmptyNight(d: { sleepHours?: number | null }): boolean {
+  return d.sleepHours != null && d.sleepHours <= 0;
+}
+
 export function upsertHealthDays(db: Database.Database, days: HealthUploadDay[]): void {
   const cols = ['date', ...SCALARS, ...JSON_COLS, 'ingested_at'];
   const placeholders = cols.map((c) => `@${c}`).join(', ');
@@ -173,6 +203,7 @@ export function upsertHealthDays(db: Database.Database, days: HealthUploadDay[])
     for (const d of rows) {
       const rec: Record<string, unknown> = { date: d.date, ingested_at: now };
       for (const c of SCALARS) rec[c] = (d as Record<string, unknown>)[c] ?? null;
+      if (hasEmptyNight(d)) for (const c of NIGHT_FIELDS) rec[c] = null;
       // Serialize an empty array as '[]', not as null. Under COALESCE null means
       // "this upload says nothing about the field", so collapsing [] into it
       // would make a symptom list unclearable: delete a mis-logged fever in

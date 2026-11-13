@@ -269,3 +269,46 @@ describe('health-db — night pulse', () => {
     expect(night.has('2026-10-18')).toBe(false);
   });
 });
+
+describe('health-db — empty night', () => {
+  const emptyNight = {
+    date: '2026-11-13',
+    sleepHours: 0,
+    deepMin: 0,
+    remMin: 0,
+    coreMin: 0,
+    awakeMin: 0,
+    napMin: 62,
+    napCount: 1,
+    steps: 21,
+  } as HealthUploadDay;
+
+  it('stores a zero-sleep night as no night, keeping the nap and the rest of the day', () => {
+    const db = openHealthDb(join(mkdtempSync(join(tmpdir(), 'hdb-')), 'health.db'));
+    upsertHealthDays(db, [emptyNight]);
+    const r = readHealthDays(db)[0];
+    expect(r.sleepHours).toBeUndefined();
+    expect(r.deepMin).toBeUndefined();
+    expect(r.awakeMin).toBeUndefined();
+    expect(r.napMin).toBe(62);
+    expect(r.steps).toBe(21);
+  });
+
+  it('a real night arriving later fills the day', () => {
+    const db = openHealthDb(join(mkdtempSync(join(tmpdir(), 'hdb-')), 'health.db'));
+    upsertHealthDays(db, [emptyNight]);
+    upsertHealthDays(db, [{ ...emptyNight, sleepHours: 6.2, deepMin: 49, remMin: 91, coreMin: 234, awakeMin: 30 }]);
+    const r = readHealthDays(db)[0];
+    expect(r.sleepHours).toBe(6.2);
+    expect(r.deepMin).toBe(49);
+  });
+
+  it('an empty night never overwrites a real one already stored', () => {
+    const db = openHealthDb(join(mkdtempSync(join(tmpdir(), 'hdb-')), 'health.db'));
+    upsertHealthDays(db, [{ ...emptyNight, sleepHours: 6.2, deepMin: 49, remMin: 91, coreMin: 234, awakeMin: 30 }]);
+    upsertHealthDays(db, [emptyNight]);
+    const r = readHealthDays(db)[0];
+    expect(r.sleepHours).toBe(6.2);
+    expect(r.awakeMin).toBe(30);
+  });
+});

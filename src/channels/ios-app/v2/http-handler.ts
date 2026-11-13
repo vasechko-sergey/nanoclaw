@@ -32,6 +32,7 @@ import type { ChannelSetup } from '../../adapter.js';
 import type { ImageCache } from './image-cache.js';
 import { HealthUploadBody } from '../../../../shared/ios-app-protocol/index.js';
 import { sickDayCheck, type SickDayRow } from '../../../modules/health-trigger/sick-day.js';
+import { republishOnNight } from '../../../modules/health-trigger/republish.js';
 import { noteDeviceTz } from '../../../modules/person-tz/index.js';
 import { readEnvFile } from '../../../env.js';
 import { userMemoryRoot, userGlobalRoot } from '../../../user-memory.js';
@@ -279,6 +280,16 @@ export function createIosHttpHandler(deps: HttpHandlerDeps) {
               allRows,
             }).catch((err) => {
               logWarn('sick-day trigger failed', { err: err instanceof Error ? err.message : String(err) });
+            });
+            // The morning card went out before the watch handed the night over:
+            // rebuild it now that this upload brought it (republish.ts).
+            void republishOnNight({
+              agentGroupId: targetAgentGroupId,
+              ownerKey: id.person_key,
+              memRoot: memHealthRoot,
+              rows: allRows,
+            }).catch((err) => {
+              logWarn('card republish failed', { err: err instanceof Error ? err.message : String(err) });
             });
           } catch (err) {
             logWarn('sick-day trigger setup failed', { err: err instanceof Error ? err.message : String(err) });
