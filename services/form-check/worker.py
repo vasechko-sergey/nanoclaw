@@ -37,10 +37,10 @@ def read_json(path):
 
 
 def clip_dir(root, value):
-    """The job's folder, only if it is a clip folder under `root`."""
+    """The job's folder, only if it is an existing clip folder under `root`."""
     d = Path(os.path.realpath(value))
     rel = os.path.relpath(d, os.path.realpath(root))
-    if not CLIP_DIR.fullmatch(rel):
+    if not CLIP_DIR.fullmatch(rel) or not d.is_dir():
         raise ValueError(f"not a clip folder: {value}")
     return d
 
@@ -74,7 +74,8 @@ def run_job(job, root, infer, now=time.time):
         job.unlink()
         return
     status = d / "status.json"
-    attempt = read_json(status).get("attempt", 0) + 1
+    last = read_json(status)  # attempts count within one queue job: a done or failed clip starts over
+    attempt = (last.get("attempt", 0) if last.get("state") in ("running", "queued") else 0) + 1
     if attempt > MAX_ATTEMPTS:  # the process died twice on this clip
         write_json(status, {"state": "failed", "attempt": attempt - 1, "reason": "worker died on this clip", "finished": now()})
         job.unlink()

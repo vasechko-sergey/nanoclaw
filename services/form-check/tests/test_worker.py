@@ -95,3 +95,20 @@ def test_decode_maps_back_to_source_pixels_and_drops_duplicates():
     people = pose.decode(out, s=0.5, dx=12, dy=0)
     assert len(people) == 1
     assert people[0][0] == pytest.approx([360, 640, 0.7], abs=1e-3)
+
+
+def test_job_for_a_missing_clip_folder_is_dropped(clip):
+    _, job, root = clip
+    gone = root / "owner" / "payne" / "form" / "2026-12-26" / "2"
+    job.write_text(json.dumps({"clip_dir": str(gone)}))
+    worker.run_job(job, root, lambda im: PERSON)
+    assert not job.exists() and not gone.exists()
+
+
+@pytest.mark.parametrize("before", [{"state": "done", "attempt": 2}, {"state": "failed", "attempt": 2}])
+def test_clip_queued_again_gets_its_attempts_back(clip, before):
+    d, job, root = clip
+    (d / "status.json").write_text(json.dumps(before))
+    worker.run_job(job, root, lambda im: PERSON)
+    assert (status(d)["state"], status(d)["attempt"]) == ("done", 1)
+    assert (d / "points.json.gz").exists() and not job.exists()

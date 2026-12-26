@@ -12,7 +12,9 @@ Input: a queue file `<FORM_QUEUE>/<name>.json`
 {"clip_dir": "<FORM_ROOT>/<person>/payne/form/<batch>/<n>"}
 ```
 
-and `clip.mp4` in that folder. `<n>` is one or two digits. A queue file that points anywhere else is dropped with a line on stderr.
+and `clip.mp4` in that folder. `<n>` is one or two digits. A queue file that points anywhere else, or to a folder that does not exist, is dropped with a line on stderr.
+
+The producer must write the queue file under another name (not ending in `.json`) and rename it into place, because an unreadable queue file is dropped.
 
 Output, in the clip folder:
 
@@ -26,7 +28,7 @@ Behaviour:
 
 - Clips are sampled at 5 frames per second, by timestamp.
 - Queue files are taken oldest first. The queue file is removed once the clip is done or has failed for good.
-- A clip gets 2 attempts. This includes attempts where the process died.
+- A queued clip gets 2 attempts. This includes attempts where the process died. Queueing a `done` or `failed` clip again starts over.
 - When the queue is empty, at most once a day, `clip.mp4` and `frames/` are deleted for clips that finished more than 30 days ago. `points.json.gz` and `status.json` stay.
 
 ## Environment
@@ -60,7 +62,7 @@ mv "$FORM_QUEUE/manual-1.tmp" "$FORM_QUEUE/manual-1.json"
 cat "$d/status.json"      # once the worker has picked it up
 ```
 
-Write the queue file under another name and rename it: a half-written `.json` file is dropped as unreadable. Create the clip folder before queueing it. To run a clip again, delete its `status.json` first, because the attempt count is kept there.
+Create the clip folder before queueing it. To run a finished clip again, queue it again.
 
 ## Model file
 
