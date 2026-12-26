@@ -1,0 +1,97 @@
+import gzip
+import json
+
+import cv2
+import numpy as np
+import pytest
+
+import pose
+import worker
+
+PERSON = [[[10.0, 20.0, 0.9]] * 17]
+
+
+@pytest.fixture
+def clip(tmp_path):
+    """A 2-second 90x160 clip at 15 fps in a real clip folder, plus its queue file."""
+    d = tmp_path / "root" / "owner" / "payne" / "form" / "2026-12-26" / "1"
+    d.mkdir(parents=True)
+    out = cv2.VideoWriter(str(d / "clip.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 15, (90, 160))
+    for i in range(30):
+        out.write(np.full((160, 90, 3), i * 8, np.uint8))
+    out.release()
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    job = queue / "2026-12-26-1.json"
+    job.write_text(json.dumps({"clip_dir": str(d)}))
+    return d, job, tmp_path / "root"
+
+
+def status(d):
+    return json.loads((d / "status.json").read_text())
+
+
+def test_done_clip_has_joints_and_one_frame_per_sample(clip):
+    d, job, root = clip
+    worker.run_job(job, root, lambda im: PERSON)
+    points = json.loads(gzip.open(d / "points.json.gz", "rt").read())
+    assert (points["w"], points["h"], points["fps"]) == (90, 160, 5)
+    assert len(points["frames"]) == 10 == len(list((d / "frames").glob("*.jpg")))
+    assert points["frames"][0]["people"] == PERSON
+    assert status(d)["state"] == "done" and not job.exists()
+
+
+def test_failing_clip_is_retried_once_then_given_up(clip):
+    d, job, root = clip
+
+    def broken(im):
+        raise RuntimeError("boom")
+
+    worker.run_job(job, root, broken)
+    assert status(d)["state"] == "queued" and job.exists()
+    worker.run_job(job, root, broken)
+    assert status(d) | {"finished": 0} == {"state": "failed", "attempt": 2, "reason": "boom", "finished": 0}
+    assert not job.exists()
+
+
+def test_clip_that_killed_the_worker_twice_is_given_up(clip):
+    d, job, root = clip
+    (d / "status.json").write_text(json.dumps({"state": "running", "attempt": 2}))
+    worker.run_job(job, root, lambda im: PERSON)
+    assert status(d)["state"] == "failed" and not job.exists()
+
+
+@pytest.mark.parametrize("bad", ["/etc", "{root}/owner/payne/memories", "{root}/owner/payne/form/../../../x/payne/form/a/1/../../..", ""])
+def test_job_outside_the_clip_folders_is_dropped(clip, bad):
+    _, job, root = clip
+    job.write_text(json.dumps({"clip_dir": bad.format(root=root)}))
+    worker.run_job(job, root, lambda im: PERSON)
+    assert not job.exists()
+
+
+def test_unreadable_clip_fails_with_a_reason(clip):
+    d, job, root = clip
+    (d / "clip.mp4").write_bytes(b"not a video")
+    worker.run_job(job, root, lambda im: PERSON)
+    assert status(d)["reason"] in ("clip does not open", "clip has no frames")
+
+
+def test_cleanup_removes_video_and_frames_after_30_days_only(clip):
+    d, job, root = clip
+    worker.run_job(job, root, lambda im: PERSON)
+    done = status(d)["finished"]
+    worker.cleanup(root, now=lambda: done + 29 * 86400)
+    assert (d / "clip.mp4").exists()
+    worker.cleanup(root, now=lambda: done + 31 * 86400)
+    assert not (d / "clip.mp4").exists() and not (d / "frames").exists()
+    assert (d / "points.json.gz").exists() and (d / "status.json").exists()
+
+
+def test_decode_maps_back_to_source_pixels_and_drops_duplicates():
+    out = np.zeros((56, 3), np.float32)
+    for i, conf in enumerate((0.9, 0.8, 0.1)):  # a person, the same person again, noise
+        out[:5, i] = [192, 320, 100, 200, conf]
+        out[5:, i] = np.tile([192, 320, 0.7], 17)
+    people = pose.decode(out, s=0.5, dx=12, dy=0)
+    assert len(people) == 1
+    assert people[0][0] == pytest.approx([360, 640, 0.7], abs=1e-3)
