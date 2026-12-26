@@ -152,3 +152,39 @@ def test_clip_queued_again_gets_its_attempts_back(clip, before):
     worker.run_job(job, root, lambda im: PERSON)
     assert (status(d)["state"], status(d)["attempt"]) == ("done", 1)
     assert (d / "points.json.gz").exists() and not job.exists()
+
+
+def test_machine_busy_time_leaves_out_idle_iowait_steal_and_guest(tmp_path):
+    stat = tmp_path / "stat"
+    stat.write_text("cpu  100 200 300 4000 500 60 70 80 90 10\ncpu0 1 1 1 1 1 1 1 1 1 1\n")
+    assert worker.proc_busy(stat) == pytest.approx(730 / os.sysconf("SC_CLK_TCK"))
+
+
+def test_others_load_is_the_machine_minus_our_own_share_since_the_previous_call():
+    readings = iter([(100.0, 10.0, 50.0), (107.0, 13.0, 52.0), (107.5, 14.0, 53.0), (108.0, 14.0, 53.0)])
+    now = {}
+
+    def busy():
+        now["busy"], now["own"], now["clock"] = next(readings)
+        return now["busy"]
+
+    others = worker.OthersLoad(busy, lambda: now["own"], lambda: now["clock"])
+    assert others() == pytest.approx(2.0)  # 7 busy seconds, 3 of them ours, over 2 seconds
+    assert others() == 0.0                 # our share is larger than the tick counters show
+    assert others() == 0.0                 # no time has passed
+
+
+def test_polite_waits_while_others_compute_then_infers_once_per_frame():
+    loads = iter([3.0, 0.6, 0.5, 0.0])
+    log = []
+
+    def infer(im):
+        log.append(("infer", im))
+        return PERSON
+
+    step = worker.polite(infer, lambda: next(loads), 0.5, lambda s: log.append(("sleep", s)))
+    assert step("a") == PERSON
+    assert log == [("sleep", 2), ("sleep", 2), ("infer", "a")]
+    del log[:]
+    step("b")  # a quiet reading: no sleep
+    assert log == [("infer", "b")]

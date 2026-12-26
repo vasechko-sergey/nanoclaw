@@ -31,6 +31,10 @@ Behaviour:
 - A queued clip gets 2 attempts. This includes attempts where the process died. Queueing a `done` or `failed` clip again starts over.
 - When the queue is empty, at most once a day, `clip.mp4` and `frames/` are deleted for clips that finished more than 30 days ago. `points.json.gz` and `status.json` stay.
 
+## Yielding the CPU
+
+Before every frame the worker reads `/proc/stat` and works out how many cores all other processes used since the previous reading. While that is above `FORM_YIELD_CORES` it sleeps 2 seconds and reads again, with no upper bound: other work on the machine comes first and the queue can wait. So a clip takes longer on a busy machine, and `seconds` in `status.json` includes the waiting. `Nice` and `CPUWeight` on the unit are not enough for this: they only rank the worker against its neighbours in the same cgroup branch, and Docker containers live in another one. Without `/proc/stat` (macOS) the worker does not wait.
+
 ## Environment
 
 | Variable | Meaning |
@@ -39,6 +43,7 @@ Behaviour:
 | `FORM_ROOT` | root that every clip folder must be under (required) |
 | `FORM_MODEL` | path to the TorchScript model file (required) |
 | `FORM_THREADS` | torch threads, default `2` |
+| `FORM_YIELD_CORES` | cores other processes may use before the worker waits, default `0.5` |
 
 ## Run
 

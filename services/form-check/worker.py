@@ -20,6 +20,7 @@ import pose
 FRAME_W = 540
 MAX_ATTEMPTS = 2
 KEEP_DAYS = 30
+YIELD_SLEEP = 2
 CLIP_DIR = re.compile(r"[\w-]+(/[\w-]+)?/payne/form/[\w-]{1,64}/\d{1,2}")
 
 
@@ -122,10 +123,43 @@ def load_model(path, threads):
     return infer
 
 
+def proc_busy(path="/proc/stat"):
+    """CPU seconds all processes on the machine have spent working since boot."""
+    with open(path) as f:
+        user, nice, system, _idle, _iowait, irq, softirq = map(int, f.readline().split()[1:8])
+    return (user + nice + system + irq + softirq) / os.sysconf("SC_CLK_TCK")
+
+
+class OthersLoad:
+    """CPU cores used by all other processes since the previous call."""
+
+    def __init__(self, busy=proc_busy, own=time.process_time, clock=time.monotonic):
+        self._read = lambda: (busy(), own(), clock())
+        self._last = self._read()
+
+    def __call__(self):
+        last, self._last = self._last, self._read()
+        busy, own, elapsed = (new - old for new, old in zip(self._last, last))
+        return max(0.0, (busy - own) / elapsed) if elapsed > 0 else 0.0
+
+
+def polite(infer, others, limit, sleep=time.sleep):
+    """`infer` that first stands still while other processes use more than `limit` cores."""
+
+    def step(im):
+        while others() > limit:  # no upper bound: the queue can wait
+            sleep(YIELD_SLEEP)
+        return infer(im)
+
+    return step
+
+
 def main():
     queue, root = Path(os.environ["FORM_QUEUE"]), os.environ["FORM_ROOT"]
     queue.mkdir(parents=True, exist_ok=True)
     infer = load_model(os.environ["FORM_MODEL"], int(os.environ.get("FORM_THREADS", "2")))
+    if os.path.exists("/proc/stat"):  # Linux only
+        infer = polite(infer, OthersLoad(), float(os.environ.get("FORM_YIELD_CORES", "0.5")))
     print("form-check ready", flush=True)
     cleaned = 0.0
     while True:
