@@ -30,11 +30,18 @@ Behaviour:
 - Send SDR H.264. HDR (HLG) video decodes to a different brightness on Linux and macOS; the cause is not identified.
 - Queue files are taken oldest first. The queue file is removed once the clip is done or has failed for good.
 - A queued clip gets 2 attempts. This includes attempts where the process died. Queueing a `done` or `failed` clip again starts over.
+- Stopping the service (SIGTERM) in the middle of a clip puts the job back in the queue and does not count the attempt.
 - When the queue is empty, at most once a day, `clip.mp4` and `frames/` are deleted for clips that finished more than 30 days ago. `points.json.gz` and `status.json` stay.
 
 ## Yielding the CPU
 
-Before every frame the worker reads `/proc/stat` and works out how many cores all other processes used since the previous reading. While that is above `FORM_YIELD_CORES` it sleeps 2 seconds and reads again, with no upper bound: other work on the machine comes first and the queue can wait. So a clip takes longer on a busy machine, and `seconds` in `status.json` includes the waiting. `Nice` and `CPUWeight` on the unit are not enough for this: they only rank the worker against its neighbours in the same cgroup branch, and Docker containers live in another one. Without `/proc/stat` (macOS) the worker does not wait.
+Before every frame the worker works out how many cores all other processes used since the previous reading, from the cgroup v2 counters: `usage_usec` of every top-level group in `/sys/fs/cgroup`, minus that of its own group. The machine-wide total in `/proc/stat` is not used, because it can miss other processes while the worker runs. A reading that spans more than 5 seconds or less than 0.5 is taken again over 1 second.
+
+While the load is above `FORM_YIELD_CORES` the worker sleeps 2 seconds and reads again, with no upper bound: other work on the machine comes first and the queue can wait. It logs one line when a wait begins and one when it ends. So a clip takes longer on a busy machine, and `seconds` in `status.json` includes the waiting. Load that starts in the middle of a frame is noticed before the next one.
+
+`Nice` and `CPUWeight` on the unit are not enough for this: they only rank the worker against its neighbours in the same cgroup branch, and Docker containers live in another one.
+
+On Linux the worker does not start if it cannot read its own cgroup v2 group, so run it as a service or in another group of its own. On other systems it does not wait.
 
 ## Environment
 

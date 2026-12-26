@@ -1,6 +1,7 @@
 import gzip
 import json
 import os
+import signal
 from pathlib import Path
 
 import cv2
@@ -154,37 +155,142 @@ def test_clip_queued_again_gets_its_attempts_back(clip, before):
     assert (d / "points.json.gz").exists() and not job.exists()
 
 
-def test_machine_busy_time_leaves_out_idle_iowait_steal_and_guest(tmp_path):
-    stat = tmp_path / "stat"
-    stat.write_text("cpu  100 200 300 4000 500 60 70 80 90 10\ncpu0 1 1 1 1 1 1 1 1 1 1\n")
-    assert worker.proc_busy(stat) == pytest.approx(730 / os.sysconf("SC_CLK_TCK"))
+def cgroups(tmp_path, own="/user.slice/w.service", **usec):
+    """A fake cgroup tree: top-level groups with the given usage, our own group below user.slice."""
+    root = tmp_path / "cgroup"
+    for name, used in {**usec, "user.slice/w.service": 7}.items():
+        d = root / name.replace("_slice", ".slice")
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "cpu.stat").write_text(f"usage_usec {used}\nuser_usec 1\n")
+    (root / "cgroup.controllers").write_text("cpu memory\n")
+    self_cgroup = tmp_path / "self"
+    self_cgroup.write_text(f"0::{own}\n")
+    return root, self_cgroup
 
 
-def test_others_load_is_the_machine_minus_our_own_share_since_the_previous_call():
-    readings = iter([(100.0, 10.0, 50.0), (107.0, 13.0, 52.0), (107.5, 14.0, 53.0), (108.0, 14.0, 53.0)])
-    now = {}
-
-    def busy():
-        now["busy"], now["own"], now["clock"] = next(readings)
-        return now["busy"]
-
-    others = worker.OthersLoad(busy, lambda: now["own"], lambda: now["clock"])
-    assert others() == pytest.approx(2.0)  # 7 busy seconds, 3 of them ours, over 2 seconds
-    assert others() == 0.0                 # our share is larger than the tick counters show
-    assert others() == 0.0                 # no time has passed
+def test_usage_is_read_per_top_level_group_and_for_our_own(tmp_path):
+    root, self_cgroup = cgroups(tmp_path, system_slice=500, user_slice=90)
+    assert worker.cgroup_usage(root, self_cgroup) == ({"system.slice": 500, "user.slice": 90}, 7)
 
 
-def test_polite_waits_while_others_compute_then_infers_once_per_frame():
-    loads = iter([3.0, 0.6, 0.5, 0.0])
-    log = []
+@pytest.mark.parametrize("own", ["/", "/user.slice/gone.service"])
+def test_usage_cannot_be_read_without_a_group_of_our_own(tmp_path, own):
+    root, self_cgroup = cgroups(tmp_path, own=own, user_slice=90)
+    with pytest.raises(OSError):
+        worker.cgroup_usage(root, self_cgroup)
+
+
+class Machine:
+    """A fake clock and fake cgroup counters; `run` lets time pass at the given loads, in cores."""
+
+    def __init__(self):
+        self.t, self.system, self.user, self.own, self.slept, self.other = 100.0, 0, 0, 0, [], 0.0
+
+    def run(self, seconds, ours=0.0):
+        self.t += seconds
+        self.system += self.other * seconds * 1e6
+        self.user += ours * seconds * 1e6
+        self.own += ours * seconds * 1e6
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.run(seconds)
+
+    def others(self):
+        return worker.OthersLoad(lambda: ({"system.slice": self.system, "user.slice": self.user}, self.own),
+                                 lambda: self.t, self.sleep)
+
+
+def test_others_load_is_every_group_minus_our_own():
+    m = Machine()
+    others = m.others()
+    m.other = 1.0
+    m.run(2, ours=2.0)
+    assert others() == pytest.approx(1.0) and m.slept == []
+
+
+@pytest.mark.parametrize("age", [0.1, 3600])
+def test_a_reading_too_short_or_too_old_is_taken_again(age):
+    m = Machine()
+    others = m.others()
+    m.run(age)          # quiet all that time
+    m.other = 1.5       # and busy only now
+    assert others() == pytest.approx(1.5) and m.slept == [1]
+
+
+@pytest.mark.parametrize("before, after", [
+    ({"system.slice": 10}, {"system.slice": 10, "machine.slice": 10**12}),  # a group appears
+    ({"system.slice": 10, "machine.slice": 10**12}, {"system.slice": 10}),  # a group disappears
+    ({"system.slice": 10**12}, {"system.slice": 10}),                       # recreated under the same name
+])
+def test_a_group_that_comes_or_goes_does_not_distort_the_load(before, after):
+    readings, t = iter([(before, 0), (after, 0)]), iter([0.0, 2.0, 2.0])
+    others = worker.OthersLoad(lambda: next(readings), lambda: next(t), None)
+    assert others() == 0.0
+
+
+def test_worker_waits_for_load_that_starts_while_it_is_running(capsys):
+    m = Machine()
+    frames = []
 
     def infer(im):
-        log.append(("infer", im))
+        frames.append(m.t)
+        if im == "b":
+            m.other = 1.0       # someone else starts while we compute
+        m.run(1.4, ours=2.0)
         return PERSON
 
-    step = worker.polite(infer, lambda: next(loads), 0.5, lambda s: log.append(("sleep", s)))
-    assert step("a") == PERSON
-    assert log == [("sleep", 2), ("sleep", 2), ("infer", "a")]
-    del log[:]
-    step("b")  # a quiet reading: no sleep
-    assert log == [("infer", "b")]
+    def sleep(seconds):
+        m.sleep(seconds)
+        if len(m.slept) == 4:
+            m.other = 0.0       # and finishes
+
+    others = m.others()
+    step = worker.polite(infer, others, 0.5, sleep, lambda: m.t)
+    m.run(1)
+    step("a")
+    step("b")
+    assert m.slept == []
+    step("c")
+    assert m.slept == [2, 2, 2, 2, 2] and len(frames) == 3
+    assert capsys.readouterr().out.splitlines() == [
+        "waiting: other processes use 1.00 cores",
+        "resumed after 10 s: other processes use 0.00 cores",
+    ]
+
+
+@pytest.fixture
+def sigterm():
+    before = signal.signal(signal.SIGTERM, worker.stop)
+    yield
+    signal.signal(signal.SIGTERM, before)
+
+
+def test_sigterm_puts_the_clip_back_without_counting_the_attempt(clip, monkeypatch, sigterm, capsys):
+    d, job, root = clip
+    (d / "status.json").write_text(json.dumps({"state": "queued", "attempt": 1}))
+
+    def infer(im):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return PERSON
+
+    monkeypatch.setenv("FORM_QUEUE", str(job.parent))
+    monkeypatch.setenv("FORM_ROOT", str(root))
+    monkeypatch.setenv("FORM_MODEL", "unused")
+    monkeypatch.setattr(worker.sys, "platform", "darwin")  # no yielding here
+    monkeypatch.setattr(worker, "load_model", lambda path, threads: infer)
+    assert worker.main() is None  # a normal return: exit code 0
+    assert (status(d)["state"], status(d)["attempt"]) == ("queued", 1) and job.exists()
+    assert "form-check stopped" in capsys.readouterr().out
+
+
+def test_on_linux_it_does_not_start_if_it_cannot_yield(tmp_path, monkeypatch, sigterm):
+    def unreadable():
+        raise OSError("no group of its own")
+
+    monkeypatch.setenv("FORM_QUEUE", str(tmp_path / "queue"))
+    monkeypatch.setenv("FORM_ROOT", str(tmp_path))
+    monkeypatch.setattr(worker.sys, "platform", "linux")
+    monkeypatch.setattr(worker, "cgroup_usage", unreadable)
+    with pytest.raises(SystemExit, match="not starting: no group of its own"):
+        worker.main()

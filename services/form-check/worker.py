@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 import time
 from pathlib import Path
@@ -21,7 +22,18 @@ FRAME_W = 540
 MAX_ATTEMPTS = 2
 KEEP_DAYS = 30
 YIELD_SLEEP = 2
+MIN_READING, MAX_READING = 0.5, 5  # seconds a load reading may span
+CGROUP = "/sys/fs/cgroup"
 CLIP_DIR = re.compile(r"[\w-]+(/[\w-]+)?/payne/form/[\w-]{1,64}/\d{1,2}")
+
+
+class Stop(BaseException):
+    """SIGTERM. Not an Exception, so that it is not taken for a broken clip."""
+
+
+def stop(signum, frame):
+    signal.signal(signum, signal.SIG_IGN)  # once is enough: let the clean-up finish
+    raise Stop
 
 
 def write_json(path, data):
@@ -84,10 +96,13 @@ def run_job(job, root, infer, now=time.time):
         write_json(status, {"state": "failed", "attempt": attempt - 1, "reason": "worker died on this clip", "finished": now()})
         job.unlink()
         return
-    write_json(status, {"state": "running", "attempt": attempt, "started": now()})
     t0 = now()
     try:
+        write_json(status, {"state": "running", "attempt": attempt, "started": t0})
         n = analyse(d, infer)
+    except Stop:  # we were asked to stop: the job stays queued and this attempt does not count
+        write_json(status, {"state": "queued", "attempt": attempt - 1})
+        raise
     except Exception as e:  # one bad clip must not stop the batch
         final = attempt >= MAX_ATTEMPTS
         write_json(status, {"state": "failed" if final else "queued", "attempt": attempt, "reason": str(e)[:300], "finished": now()})
@@ -123,43 +138,79 @@ def load_model(path, threads):
     return infer
 
 
-def proc_busy(path="/proc/stat"):
-    """CPU seconds all processes on the machine have spent working since boot."""
-    with open(path) as f:
-        user, nice, system, _idle, _iowait, irq, softirq = map(int, f.readline().split()[1:8])
-    return (user + nice + system + irq + softirq) / os.sysconf("SC_CLK_TCK")
+def usage_usec(group):
+    """CPU time a cgroup has used, its descendants included."""
+    return int(dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())["usage_usec"])
+
+
+def cgroup_usage(root=CGROUP, self_cgroup="/proc/self/cgroup"):
+    """({top-level group: usec}, usec of our own group)."""
+    lines = Path(self_cgroup).read_text().splitlines()
+    own = next((line[3:] for line in lines if line.startswith("0::")), "/").strip("/")
+    if not own:
+        raise OSError("this process has no cgroup v2 group of its own")
+    groups = {}
+    for group in Path(root).iterdir():
+        try:
+            groups[group.name] = usage_usec(group)
+        except OSError:  # a plain file, or a group removed while we were looking
+            pass
+    return groups, usage_usec(Path(root) / own)
 
 
 class OthersLoad:
-    """CPU cores used by all other processes since the previous call."""
+    """CPU cores used by all other processes since the previous call.
 
-    def __init__(self, busy=proc_busy, own=time.process_time, clock=time.monotonic):
-        self._read = lambda: (busy(), own(), clock())
-        self._last = self._read()
+    Counted by cgroup: the machine-wide total in /proc/stat can miss other processes while we run.
+    """
+
+    def __init__(self, usage=None, clock=time.monotonic, sleep=time.sleep):
+        self._usage, self._clock, self._sleep = usage or cgroup_usage, clock, sleep
+        self._take()
+
+    def _take(self):
+        self._last = (self._clock(), *self._usage())
 
     def __call__(self):
-        last, self._last = self._last, self._read()
-        busy, own, elapsed = (new - old for new, old in zip(self._last, last))
-        return max(0.0, (busy - own) / elapsed) if elapsed > 0 else 0.0
+        if not MIN_READING <= self._clock() - self._last[0] <= MAX_READING:
+            self._take()  # an old average says nothing about now, a short one is noise
+            self._sleep(1)
+        t0, before, own_before = self._last
+        self._take()
+        t1, after, own_after = self._last
+        total = sum(max(0, after[g] - before[g]) for g in before.keys() & after.keys())
+        return max(0.0, (total - (own_after - own_before)) / 1e6 / (t1 - t0))
 
 
-def polite(infer, others, limit, sleep=time.sleep):
+def polite(infer, others, limit, sleep=time.sleep, clock=time.monotonic):
     """`infer` that first stands still while other processes use more than `limit` cores."""
 
     def step(im):
-        while others() > limit:  # no upper bound: the queue can wait
-            sleep(YIELD_SLEEP)
+        load = others()
+        if load > limit:
+            print(f"waiting: other processes use {load:.2f} cores", flush=True)
+            since = clock()
+            while load > limit:  # no upper bound: the queue can wait
+                sleep(YIELD_SLEEP)
+                load = others()
+            print(f"resumed after {clock() - since:.0f} s: other processes use {load:.2f} cores", flush=True)
         return infer(im)
 
     return step
 
 
-def main():
+def serve():
     queue, root = Path(os.environ["FORM_QUEUE"]), os.environ["FORM_ROOT"]
     queue.mkdir(parents=True, exist_ok=True)
+    others = None
+    if sys.platform == "linux":
+        try:
+            others = OthersLoad()
+        except (OSError, KeyError, ValueError) as e:
+            sys.exit(f"cannot tell what other processes use, not starting: {e}")
     infer = load_model(os.environ["FORM_MODEL"], int(os.environ.get("FORM_THREADS", "2")))
-    if os.path.exists("/proc/stat"):  # Linux only
-        infer = polite(infer, OthersLoad(), float(os.environ.get("FORM_YIELD_CORES", "0.5")))
+    if others:
+        infer = polite(infer, others, float(os.environ.get("FORM_YIELD_CORES", "0.5")))
     print("form-check ready", flush=True)
     cleaned = 0.0
     while True:
@@ -171,6 +222,14 @@ def main():
             cleanup(root)
             cleaned = time.time()
         time.sleep(5)
+
+
+def main():
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        serve()
+    except Stop:
+        print("form-check stopped", flush=True)
 
 
 if __name__ == "__main__":
