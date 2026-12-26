@@ -62,7 +62,7 @@ mv "$FORM_QUEUE/manual-1.tmp" "$FORM_QUEUE/manual-1.json"
 cat "$d/status.json"      # once the worker has picked it up
 ```
 
-Create the clip folder before queueing it. To run a finished clip again, queue it again.
+Create the clip folder before queueing it. To run a finished clip again, queue it again. This works only while the video is kept (30 days).
 
 ## Model file
 

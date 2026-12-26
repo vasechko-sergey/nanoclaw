@@ -1,5 +1,7 @@
 import gzip
 import json
+import os
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -61,12 +63,50 @@ def test_clip_that_killed_the_worker_twice_is_given_up(clip):
     assert status(d)["state"] == "failed" and not job.exists()
 
 
-@pytest.mark.parametrize("bad", ["/etc", "{root}/owner/payne/memories", "{root}/owner/payne/form/../../../x/payne/form/a/1/../../..", ""])
-def test_job_outside_the_clip_folders_is_dropped(clip, bad):
+@pytest.mark.parametrize("bad", [
+    "/etc",
+    "{root}/owner/payne/memories",
+    "{root}/owner/payne/form/../../../x/payne/form/a/1/../../..",
+    "",
+    "{tmp}/outside/x/payne/form/a/1",
+    "{root}/owner/payne/form/link/1",  # a symlink to the folder above
+])
+def test_job_outside_the_clip_folders_is_dropped(clip, tmp_path, monkeypatch, bad):
     _, job, root = clip
-    job.write_text(json.dumps({"clip_dir": bad.format(root=root)}))
+    outside = tmp_path / "outside" / "x" / "payne" / "form" / "a" / "1"
+    outside.mkdir(parents=True)
+    link = root / "owner" / "payne" / "form" / "link" / "1"
+    link.parent.mkdir()
+    link.symlink_to(outside)
+    monkeypatch.chdir(tmp_path)  # "" means the current folder
+    value = bad.format(root=root, tmp=tmp_path)
+    target = Path(os.path.realpath(value))
+    if value != "/etc":
+        target.mkdir(parents=True, exist_ok=True)  # it exists, so only the containment check can refuse it
+    job.write_text(json.dumps({"clip_dir": value}))
     worker.run_job(job, root, lambda im: PERSON)
     assert not job.exists()
+    assert not (target / "status.json").exists() and not (target / "frames").exists()
+
+
+def test_job_for_an_unwritable_clip_folder_is_dropped(clip, capsys):
+    d, job, root = clip
+    d.chmod(0o555)
+    try:
+        worker.run_job(job, root, lambda im: PERSON)
+    finally:
+        d.chmod(0o755)
+    assert not job.exists() and not (d / "status.json").exists()
+    assert "clip folder is not writable" in capsys.readouterr().err
+
+
+def test_lost_frame_is_retried_once_then_given_up(clip, monkeypatch):
+    d, job, root = clip
+    monkeypatch.setattr(worker.cv2, "imwrite", lambda *args: False)
+    worker.run_job(job, root, lambda im: PERSON)
+    assert (status(d)["state"], status(d)["reason"]) == ("queued", "frame write failed") and job.exists()
+    worker.run_job(job, root, lambda im: PERSON)
+    assert (status(d)["state"], status(d)["reason"]) == ("failed", "frame write failed") and not job.exists()
 
 
 def test_unreadable_clip_fails_with_a_reason(clip):

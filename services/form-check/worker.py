@@ -42,6 +42,8 @@ def clip_dir(root, value):
     rel = os.path.relpath(d, os.path.realpath(root))
     if not CLIP_DIR.fullmatch(rel) or not d.is_dir():
         raise ValueError(f"not a clip folder: {value}")
+    if not os.access(d, os.W_OK):
+        raise ValueError("clip folder is not writable")
     return d
 
 
@@ -55,7 +57,8 @@ def analyse(d, infer):
         size = im.shape[1], im.shape[0]
         frames.append({"t": t, "people": infer(im)})
         small = cv2.resize(im, (FRAME_W, round(FRAME_W * size[1] / size[0])), interpolation=cv2.INTER_AREA)
-        cv2.imwrite(str(frames_dir / f"{len(frames) - 1:05d}.jpg"), small, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        if not cv2.imwrite(str(frames_dir / f"{len(frames) - 1:05d}.jpg"), small, [cv2.IMWRITE_JPEG_QUALITY, 70]):
+            raise OSError("frame write failed")
     if not frames:
         raise ValueError("clip has no frames")
     tmp = d / "points.json.gz.tmp"
@@ -106,6 +109,7 @@ def load_model(path, threads):
     import torch
 
     torch.set_num_threads(threads)
+    cv2.setNumThreads(threads)
     net = torch.jit.load(path, map_location="cpu").eval()
 
     def infer(im):
