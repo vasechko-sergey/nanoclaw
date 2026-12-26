@@ -27,6 +27,7 @@ Output, in the clip folder:
 Behaviour:
 
 - Clips are sampled at 5 frames per second, by timestamp.
+- Send SDR H.264. HDR (HLG) video decodes to a different brightness on Linux and macOS; the cause is not identified.
 - Queue files are taken oldest first. The queue file is removed once the clip is done or has failed for good.
 - A queued clip gets 2 attempts. This includes attempts where the process died. Queueing a `done` or `failed` clip again starts over.
 - When the queue is empty, at most once a day, `clip.mp4` and `frames/` are deleted for clips that finished more than 30 days ago. `points.json.gz` and `status.json` stay.
