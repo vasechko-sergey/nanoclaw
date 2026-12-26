@@ -1,5 +1,6 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.12.1+cpu
-opencv-python-headless==5.1.0.95
+# HDR phone video (HLG/BT.2020): 5.1.0.95 returned a different, clipped brightness; re-check a frame before bumping.
+opencv-python-headless==5.0.0.93
 numpy==2.4.6
 pytest==9.2.0
