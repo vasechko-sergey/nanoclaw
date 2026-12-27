@@ -2,12 +2,14 @@ import gzip
 import json
 import os
 import signal
+import struct
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
 
+import colour
 import pose
 import worker
 
@@ -294,3 +296,71 @@ def test_on_linux_it_does_not_start_if_it_cannot_yield(tmp_path, monkeypatch, si
     monkeypatch.setattr(worker, "cgroup_usage", unreadable)
     with pytest.raises(SystemExit, match="not starting: no group of its own"):
         worker.main()
+
+
+def box(name, *payload, wide=False):
+    body = b"".join(payload)
+    if wide:  # 64-bit size
+        return struct.pack(">I4sQ", 1, name, 16 + len(body)) + body
+    return struct.pack(">I4s", 8 + len(body), name) + body
+
+
+def colr(transfer, kind=b"nclx"):
+    return box(b"colr", kind, struct.pack(">HHH", 9, transfer, 9), b"\0" if kind == b"nclx" else b"")
+
+
+def track(handler, *extensions, codec=b"avc1"):
+    entry = box(codec, bytes(78), *extensions)
+    stsd = box(b"stsd", bytes(4), struct.pack(">I", 1), entry)
+    hdlr = box(b"hdlr", bytes(8), handler, bytes(13))
+    return box(b"trak", box(b"tkhd", bytes(84)), box(b"mdia", hdlr, box(b"minf", box(b"stbl", stsd))))
+
+
+def movie(*tracks, wide=False):
+    """An mp4 without any picture: header, media data, then the description, as phones write it."""
+    return box(b"ftyp", b"isom") + box(b"mdat", bytes(64), wide=wide) + box(b"moov", box(b"mvhd", bytes(100)), *tracks)
+
+
+@pytest.mark.parametrize("data, transfer", [
+    (movie(track(b"vide", colr(18))), 18),
+    (movie(track(b"vide", box(b"avcC", bytes(20)), colr(16, b"nclc"), codec=b"hvc1")), 16),
+    (movie(track(b"vide", colr(1)), wide=True), 1),
+    (movie(track(b"soun", colr(18)), track(b"vide", colr(1))), 1),  # only the video track counts
+    (movie(track(b"vide", box(b"avcC", bytes(20)))), None),         # no colour box
+    (movie(track(b"vide", box(b"colr", b"prof", bytes(40)))), None),
+])
+def test_transfer_is_read_from_the_colour_box_of_the_video_track(tmp_path, data, transfer):
+    (tmp_path / "clip.mp4").write_bytes(data)
+    assert colour.transfer(tmp_path / "clip.mp4") == transfer
+
+
+HDR = movie(track(b"vide", colr(18)))
+
+
+@pytest.mark.parametrize("data", [
+    b"", b"not a video", HDR[:-1], HDR[:-12], HDR[:100],
+    struct.pack(">I4s", 3, b"moov"),                  # a size smaller than the header
+    struct.pack(">I4sQ", 1, b"moov", 2**64 - 1),      # a size far past the end
+    struct.pack(">I4s", 1, b"moov"),                  # the 64-bit size is missing
+    box(b"moov", box(b"trak", box(b"mdia", box(b"hdlr", b"ab")))),
+])
+def test_a_broken_file_has_no_transfer_and_raises_nothing(tmp_path, data):
+    (tmp_path / "clip.mp4").write_bytes(data)
+    assert colour.transfer(tmp_path / "clip.mp4") in (None, 18)
+
+
+def test_a_missing_file_has_no_transfer(tmp_path):
+    assert colour.transfer(tmp_path / "clip.mp4") is None
+
+
+@pytest.mark.parametrize("transfer", [16, 18])
+def test_hdr_clip_fails_at_once_without_running_the_model(clip, transfer):
+    d, job, root = clip
+    (d / "clip.mp4").write_bytes(movie(track(b"vide", colr(transfer))))
+    frames = []
+    worker.run_job(job, root, frames.append)
+    assert status(d) | {"finished": 0} == {
+        "state": "failed", "attempt": 1, "finished": 0,
+        "reason": "ролик в HDR, на нём замер ошибается: пришли его в обычном качестве (SDR)",
+    }
+    assert not frames and not job.exists() and not (d / "frames").exists()

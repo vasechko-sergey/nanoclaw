@@ -16,6 +16,7 @@ from pathlib import Path
 
 import cv2
 
+import colour
 import pose
 
 FRAME_W = 540
@@ -25,6 +26,13 @@ YIELD_SLEEP = 2
 MIN_READING, MAX_READING = 0.5, 5  # seconds a load reading may span
 CGROUP = "/sys/fs/cgroup"
 CLIP_DIR = re.compile(r"[\w-]+(/[\w-]+)?/payne/form/[\w-]{1,64}/\d{1,2}")
+
+
+HDR_REASON = "ролик в HDR, на нём замер ошибается: пришли его в обычном качестве (SDR)"
+
+
+class Rejected(ValueError):
+    """A clip we will not measure. Another attempt would not change that."""
 
 
 class Stop(BaseException):
@@ -62,6 +70,8 @@ def clip_dir(root, value):
 
 def analyse(d, infer):
     """clip.mp4 -> frames/*.jpg and points.json.gz. Returns the number of frames."""
+    if colour.transfer(d / "clip.mp4") in colour.HDR:
+        raise Rejected(HDR_REASON)
     frames_dir = d / "frames"
     shutil.rmtree(frames_dir, ignore_errors=True)
     frames_dir.mkdir()
@@ -104,7 +114,7 @@ def run_job(job, root, infer, now=time.time):
         write_json(status, {"state": "queued", "attempt": attempt - 1})
         raise
     except Exception as e:  # one bad clip must not stop the batch
-        final = attempt >= MAX_ATTEMPTS
+        final = attempt >= MAX_ATTEMPTS or isinstance(e, Rejected)
         write_json(status, {"state": "failed" if final else "queued", "attempt": attempt, "reason": str(e)[:300], "finished": now()})
         if final:
             job.unlink()

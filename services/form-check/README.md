@@ -27,7 +27,7 @@ Output, in the clip folder:
 Behaviour:
 
 - Clips are sampled at 5 frames per second, by timestamp.
-- Send SDR H.264. HDR (HLG) video decodes to a different brightness on Linux and macOS; the cause is not identified.
+- Send SDR H.264: an HDR clip (HLG or PQ in the `colr` box of the video track) is failed at once, without a second attempt, because its brightness is decoded differently on Linux and macOS and the measurement goes wrong.
 - Queue files are taken oldest first. The queue file is removed once the clip is done or has failed for good.
 - A queued clip gets 2 attempts. This includes attempts where the process died. Queueing a `done` or `failed` clip again starts over.
 - Stopping the service (SIGTERM) in the middle of a clip puts the job back in the queue and does not count the attempt.
