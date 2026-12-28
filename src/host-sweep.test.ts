@@ -118,6 +118,17 @@ describe('decideStuckAction', () => {
     expect(res.action).toBe('ok');
   });
 
+  it('leaves a claim held for ten minutes alone, however quiet it has been since', () => {
+    // A message stays claimed until its subagents are done.
+    const res = decideStuckAction({
+      now: BASE,
+      heartbeatMtimeMs: BASE - 9 * 60_000,
+      containerState: null,
+      claims: [claim('msg-1', 10 * 60_000)],
+    });
+    expect(res.action).toBe('ok');
+  });
+
   it('does not kill when claim age is below tolerance', () => {
     const res = decideStuckAction({
       now: BASE,
