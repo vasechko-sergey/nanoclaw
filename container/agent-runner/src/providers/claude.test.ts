@@ -5,6 +5,7 @@ import {
   createToolExecutionTracker,
   extractToolResultText,
   translateSdkMessage,
+  translateStream,
 } from './claude.js';
 import type { ProviderEvent } from './types.js';
 import { extractDataNumbers } from '../verification/numbers.js';
@@ -234,11 +235,11 @@ describe('subagent report tracker', () => {
     expect(r.onMessage(done('agent-1'))).toEqual([{ type: 'tool_use_end', id: 'agent-1', output: 'one 11.5' }]);
   });
 
-  it('falls back to the summary, which the parent reads too', () => {
+  it('gives nothing for a call no subagent text was streamed for: the summary may be the parent\'s own words', () => {
     const r = createSubagentReportTracker();
-    expect(r.onMessage(done('agent-1', 'depth 77.5'))).toEqual([
-      { type: 'tool_use_end', id: 'agent-1', output: 'depth 77.5' },
-    ]);
+    expect(r.onMessage(done('toolu_bash', 'Check that depth is 142.37'))).toEqual([]);
+    r.onMessage(text('depth 77.5', 'agent-1'));
+    expect(r.onMessage(done('toolu_bash', 'Check that depth is 142.37'))).toEqual([]);
   });
 
   it("ignores the agent's own text and notifications without a call", () => {
@@ -247,9 +248,8 @@ describe('subagent report tracker', () => {
     expect(r.onMessage({ type: 'system', subtype: 'task_notification', summary: 'x' })).toEqual([]);
   });
 
-  it('the gate accepts a number from the report and refuses one only the subagent has read', () => {
-    const r = createSubagentReportTracker();
-    const stream: unknown[] = [
+  it('the gate accepts a number from the report and refuses one only the subagent has read', async () => {
+    const events = await collect([
       toolUse(),
       {
         type: 'user',
@@ -258,17 +258,55 @@ describe('subagent report tracker', () => {
       },
       text('depth 77.5'),
       done('agent-1'),
-    ];
-    const grounding = new Set<string>();
-    for (const m of stream) {
-      const events: ProviderEvent[] = [...translateSdkMessage(m), ...r.onMessage(m)];
-      for (const e of events) {
-        if (e.type === 'tool_use_end' && e.output) for (const n of extractDataNumbers(e.output)) grounding.add(n);
-      }
-    }
+    ]);
+    const seen = events.map((e) => (e.type === 'tool_use_end' ? (e.output ?? '') : '')).join('\n');
+    const grounding = extractDataNumbers(seen);
     expect(gateOutboundText('<message to="owner">глубина 77.5</message>', grounding).grounded).toBe(true);
     expect(gateOutboundText('<message to="owner">глубина 142.37</message>', grounding).ungrounded).toEqual(['142.37']);
   });
+});
+
+/** Every event `translateStream` gives for these SDK messages. */
+async function collect(messages: unknown[]): Promise<ProviderEvent[]> {
+  async function* sdk() {
+    yield* messages;
+  }
+  const events: ProviderEvent[] = [];
+  const trackers = { tools: createToolExecutionTracker(), compaction: createCompactionTracker(), isAborted: () => false };
+  for await (const e of translateStream(sdk(), trackers)) events.push(e);
+  return events;
+}
+
+/**
+ * The CLI reports a Bash call of a few seconds as a task, with the description
+ * the model wrote as the summary. That is no source for a number.
+ */
+it('translateStream — an agent that starts no subagent gets the events it always got', async () => {
+  const description = 'Check that depth is 142.37';
+  const task = { type: 'system', task_id: 'b1', tool_use_id: 'toolu_bash' };
+  const own = (type: string, content: unknown[]) => ({ type, message: { content }, parent_tool_use_id: null });
+  const events = await collect([
+    { type: 'system', subtype: 'init', session_id: 's1' },
+    own('assistant', [{ type: 'text', text: 'checking' }]),
+    own('assistant', [{ type: 'tool_use', id: 'toolu_bash', name: 'Bash', input: { command: 'sleep 5', description } }]),
+    { ...task, subtype: 'task_started', description, task_type: 'local_bash' },
+    { ...task, subtype: 'task_notification', status: 'completed', summary: description },
+    own('user', [{ type: 'tool_result', tool_use_id: 'toolu_bash', content: 'out' }]),
+    { type: 'stream_event', event: { type: 'message_start' }, parent_tool_use_id: null },
+    own('assistant', [{ type: 'text', text: 'done' }]),
+    { type: 'result', subtype: 'success', is_error: false, result: 'done' },
+  ]);
+
+  expect(events.filter((e) => e.type === 'activity')).toHaveLength(9);
+  expect(events.filter((e) => e.type !== 'activity')).toEqual([
+    { type: 'init', continuation: 's1' },
+    { type: 'assistant_text', text: 'checking' },
+    { type: 'tool_use_start', id: 'toolu_bash' },
+    { type: 'progress', message: description },
+    { type: 'tool_use_end', id: 'toolu_bash', output: 'out' },
+    { type: 'assistant_text', text: 'done' },
+    { type: 'result', text: 'done', isError: false },
+  ]);
 });
 
 /**
@@ -334,6 +372,43 @@ describe('tool execution tracker', () => {
     t.started('t1');
     t.onEvent({ type: 'tool_use_end', id: 't1' });
     expect(t.isRunning()).toBe(false);
+  });
+
+  describe('tools of a subagent', () => {
+    const task = (subtype: string, task_id = 'sub-1') => ({ type: 'system', subtype, task_id });
+    const result: ProviderEvent = { type: 'result', text: 'done' };
+
+    it("outlive the parent's result, the parent's own do not", () => {
+      const t = createToolExecutionTracker();
+      t.onMessage(task('task_started'));
+      t.started('inner', 'sub-1');
+      t.started('own');
+      t.onEvent(result);
+      expect(t.isRunning()).toBe(true);
+      t.finished('inner');
+      expect(t.isRunning()).toBe(false);
+    });
+
+    it('end with the notification of their subagent when their own end got lost', () => {
+      const t = createToolExecutionTracker();
+      t.onMessage(task('task_started', 'sub-1'));
+      t.onMessage(task('task_started', 'sub-2'));
+      t.started('inner-1', 'sub-1');
+      t.started('inner-2', 'sub-2');
+      t.onEvent(result);
+      t.onMessage(task('task_notification', 'sub-1'));
+      expect(t.isRunning()).toBe(true);
+      t.onMessage(task('task_notification', 'sub-2'));
+      expect(t.isRunning()).toBe(false);
+    });
+
+    it('do not outlive the result when no notification is to come', () => {
+      // A forked skill's tools name a subagent too, but older CLIs report no task for it.
+      const t = createToolExecutionTracker();
+      t.started('inner', 'fork-1');
+      t.onEvent(result);
+      expect(t.isRunning()).toBe(false);
+    });
   });
 
   it("the turn's result clears whatever is left", () => {

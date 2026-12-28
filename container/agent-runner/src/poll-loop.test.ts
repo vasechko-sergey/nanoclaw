@@ -25,6 +25,7 @@ import {
   liveWorkoutIdOf,
 } from './poll-loop.js';
 import { setCurrentLiveWorkout } from './current-batch.js';
+import { createCompactionTracker, createToolExecutionTracker, translateStream } from './providers/claude.js';
 import { MockProvider } from './providers/mock.js';
 import type { AgentQuery, ProviderEvent } from './providers/types.js';
 import { requestContextTool, onContextResponse } from './mcp-tools/request_context.js';
@@ -2601,5 +2602,105 @@ describe('mid-workout replies', () => {
     );
 
     expect(outRows()[0].kind).toBe('chat');
+  });
+});
+
+/**
+ * Subagents run in the background by default: the parent's turn ends while
+ * they work, and the CLI streams nothing while one of their tools runs. Ending
+ * the query then kills the subagent, with the batch acked and no word to the
+ * user.
+ */
+describe("a background subagent's tool after the parent's result", () => {
+  const routing: RoutingContext = { platformId: 'tg-1', channelType: 'telegram', threadId: null, inReplyTo: null };
+  const IDLE_MS = 150;
+
+  beforeEach(() => {
+    process.env.NANOCLAW_STREAM_IDLE_TIMEOUT_MS = String(IDLE_MS);
+    getInboundDb()
+      .prepare(
+        `INSERT INTO destinations (name, display_name, type, channel_type, platform_id, agent_group_id)
+         VALUES ('family', 'family', 'channel', 'telegram', 'tg-1', NULL)`,
+      )
+      .run();
+  });
+  afterEach(() => {
+    delete process.env.NANOCLAW_STREAM_IDLE_TIMEOUT_MS;
+  });
+
+  const quiet = () => new Promise((r) => setTimeout(r, IDLE_MS * 4));
+  const task = (subtype: string) => ({ type: 'system', subtype, task_id: 'sub-1', tool_use_id: 'toolu_agent' });
+  const result = (text: string) => ({ type: 'result', subtype: 'success', is_error: false, result: text });
+  const innerCall = {
+    type: 'assistant',
+    message: { content: [{ type: 'tool_use', id: 'inner', name: 'Bash', input: {} }] },
+    parent_tool_use_id: 'toolu_agent',
+  };
+
+  /** Runs the real translation and tool tracker under the real poll loop. */
+  async function run(script: (tools: ReturnType<typeof createToolExecutionTracker>) => AsyncGenerator<unknown>) {
+    const tools = createToolExecutionTracker();
+    let aborted = false;
+    markProcessing(['m1']);
+    await processQuery(
+      {
+        push: () => {},
+        end: () => {},
+        abort: () => {
+          aborted = true;
+        },
+        toolsExecuting: tools.isRunning,
+        events: translateStream(script(tools), {
+          tools,
+          compaction: createCompactionTracker(),
+          isAborted: () => aborted,
+        }),
+      },
+      routing,
+      ['m1'],
+      'mock',
+    );
+    const rows = getOutboundDb().prepare('SELECT content FROM messages_out ORDER BY seq').all() as { content: string }[];
+    return { aborted, out: rows.map((r) => r.content).join('\n') };
+  }
+
+  it('is waited out, and the review reaches the user', async () => {
+    const { aborted, out } = await run(async function* (tools) {
+      yield task('task_started');
+      yield innerCall;
+      tools.started('inner', 'sub-1');
+      yield result('<message to="family">Смотрю</message>');
+      await quiet();
+      tools.finished('inner');
+      yield task('task_notification');
+      yield result('<message to="family">Разбор готов</message>');
+    });
+    expect(out).toContain('Разбор готов');
+    expect(aborted).toBe(false);
+  });
+
+  it('whose end got lost holds the query only until the subagent reports back', async () => {
+    const { aborted, out } = await run(async function* (tools) {
+      yield task('task_started');
+      yield innerCall;
+      tools.started('inner', 'sub-1');
+      yield result('<message to="family">Смотрю</message>');
+      yield task('task_notification');
+      await quiet();
+      yield result('<message to="family">поздно</message>');
+    });
+    expect(aborted).toBe(true);
+    expect(out).not.toContain('поздно');
+  });
+
+  it('a subagent that runs no tool and says nothing still hits the idle limit', async () => {
+    const { aborted, out } = await run(async function* () {
+      yield task('task_started');
+      yield result('<message to="family">Смотрю</message>');
+      await quiet();
+      yield result('<message to="family">поздно</message>');
+    });
+    expect(aborted).toBe(true);
+    expect(out).not.toContain('поздно');
   });
 });

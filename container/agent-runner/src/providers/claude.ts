@@ -407,24 +407,43 @@ export function createCompactionTracker(): {
  * result clears whatever is left, so a lost hook can't disarm the watchdog
  * past the turn. Keyed by tool_use_id: a subagent's own tools open and close
  * inside its call.
+ *
+ * Unless the subagent runs in the background: then the parent's result comes
+ * while its tools still run. Those stay until the task_notification of their
+ * subagent at the latest — and only if its task_started was seen, so there is
+ * a notification to wait for. A hook's agent_id is that task's id.
  */
 export function createToolExecutionTracker(): {
-  started: (toolUseId: string | undefined) => void;
+  started: (toolUseId: string | undefined, agentId?: string) => void;
   finished: (toolUseId: string | undefined) => void;
+  onMessage: (message: unknown) => void;
   onEvent: (event: ProviderEvent) => void;
   isRunning: () => boolean;
 } {
-  const running = new Set<string>();
+  const running = new Map<string, string | undefined>(); // tool_use_id → the subagent that called it
+  const openTasks = new Set<string>();
+  const drop = (gone: (agentId: string | undefined) => boolean) => {
+    for (const [id, agentId] of running) if (gone(agentId)) running.delete(id);
+  };
   return {
-    started: (id) => {
-      if (id) running.add(id);
+    started: (id, agentId) => {
+      if (id) running.set(id, agentId);
     },
     finished: (id) => {
       if (id) running.delete(id);
     },
+    onMessage: (message) => {
+      const { type, subtype, task_id: taskId } = message as { type?: string; subtype?: string; task_id?: string };
+      if (type !== 'system' || !taskId) return;
+      if (subtype === 'task_started') openTasks.add(taskId);
+      else if (subtype === 'task_notification') {
+        openTasks.delete(taskId);
+        drop((agentId) => agentId === taskId);
+      }
+    },
     onEvent: (event) => {
       if (event.type === 'tool_use_end') running.delete(event.id);
-      else if (event.type === 'result') running.clear();
+      else if (event.type === 'result') drop((agentId) => !agentId || !openTasks.has(agentId));
     },
     isRunning: () => running.size > 0,
   };
@@ -435,8 +454,10 @@ export function createToolExecutionTracker(): {
  * reaches the parent later, in a notification the stream shows only as
  * `task_notification`, so without this the numbers the parent took from the
  * report would look invented to the factuality gate. The report is what the
- * subagent wrote after its last tool call; when the CLI does not stream that
- * text, the notification's summary stands in — the parent reads it as well.
+ * subagent wrote after its last tool call.
+ *
+ * The notification's own `summary` is never used: ordinary Bash calls are
+ * reported as tasks too, and there it is the description the parent wrote.
  */
 export function createSubagentReportTracker(): { onMessage: (message: unknown) => ProviderEvent[] } {
   const reports = new Map<string, string[]>();
@@ -448,7 +469,6 @@ export function createSubagentReportTracker(): { onMessage: (message: unknown) =
         parent_tool_use_id?: string | null;
         message?: { content?: unknown };
         tool_use_id?: string;
-        summary?: string;
       };
       if (m.type === 'assistant' && m.parent_tool_use_id && Array.isArray(m.message?.content)) {
         for (const part of m.message.content as { type?: string; text?: string }[]) {
@@ -458,13 +478,45 @@ export function createSubagentReportTracker(): { onMessage: (message: unknown) =
           }
         }
       } else if (m.type === 'system' && m.subtype === 'task_notification' && m.tool_use_id) {
-        const output = reports.get(m.tool_use_id)?.join('\n') ?? m.summary;
+        const report = reports.get(m.tool_use_id);
         reports.delete(m.tool_use_id);
-        return [{ type: 'tool_use_end', id: m.tool_use_id, output }];
+        if (report) return [{ type: 'tool_use_end', id: m.tool_use_id, output: report.join('\n') }];
       }
       return [];
     },
   };
+}
+
+/** The provider events of one query, from the SDK's messages. */
+export async function* translateStream(
+  messages: AsyncIterable<unknown>,
+  {
+    tools,
+    compaction,
+    isAborted,
+  }: {
+    tools: ReturnType<typeof createToolExecutionTracker>;
+    compaction: ReturnType<typeof createCompactionTracker>;
+    isAborted: () => boolean;
+  },
+): AsyncGenerator<ProviderEvent> {
+  const subagentReports = createSubagentReportTracker();
+  let messageCount = 0;
+  for await (const message of messages) {
+    if (isAborted()) return;
+    compaction.onMessage();
+    tools.onMessage(message);
+    messageCount++;
+
+    // Yield activity for every SDK event so the poll loop knows the agent is working
+    yield { type: 'activity' };
+
+    for (const event of [...translateSdkMessage(message), ...subagentReports.onMessage(message)]) {
+      tools.onEvent(event);
+      yield event;
+    }
+  }
+  log(`Query completed after ${messageCount} SDK messages`);
 }
 
 function createPreCompactHook(assistantName?: string, onPreCompact?: () => void): HookCallback {
@@ -567,7 +619,6 @@ export class ClaudeProvider implements AgentProvider {
     // What the CLI is really executing, as opposed to tool calls merely
     // streamed — the watchdog's notion of "a tool is running".
     const tools = createToolExecutionTracker();
-    const subagentReports = createSubagentReportTracker();
     const toolUseIdOf = (input: unknown, id: string | undefined) => (input as { tool_use_id?: string }).tool_use_id ?? id;
 
     const instructions = input.systemContext?.instructions;
@@ -606,7 +657,7 @@ export class ClaudeProvider implements AgentProvider {
             {
               hooks: [
                 (input, id, opts) => {
-                  tools.started(toolUseIdOf(input, id));
+                  tools.started(toolUseIdOf(input, id), (input as { agent_id?: string }).agent_id);
                   return preToolUseHook(input, id, opts);
                 },
               ],
@@ -639,28 +690,10 @@ export class ClaudeProvider implements AgentProvider {
 
     let aborted = false;
 
-    async function* translateEvents(): AsyncGenerator<ProviderEvent> {
-      let messageCount = 0;
-      for await (const message of sdkResult) {
-        if (aborted) return;
-        compaction.onMessage();
-        messageCount++;
-
-        // Yield activity for every SDK event so the poll loop knows the agent is working
-        yield { type: 'activity' };
-
-        for (const event of [...translateSdkMessage(message), ...subagentReports.onMessage(message)]) {
-          tools.onEvent(event);
-          yield event;
-        }
-      }
-      log(`Query completed after ${messageCount} SDK messages`);
-    }
-
     return {
       push: (msg) => stream.push(msg),
       end: () => stream.end(),
-      events: translateEvents(),
+      events: translateStream(sdkResult, { tools, compaction, isAborted: () => aborted }),
       isBusy: compaction.isBusy,
       toolsExecuting: tools.isRunning,
       abort: () => {
