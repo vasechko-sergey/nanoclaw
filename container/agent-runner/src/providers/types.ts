@@ -164,7 +164,10 @@ export type ProviderEvent =
   | { type: 'tool_use_start'; id: string }
   /** Pair of `tool_use_start`. See that event's docs. `output` carries the
    *  tool_result text (when the provider can surface it) so the poll-loop can
-   *  build a per-turn grounding set for the factuality gate. */
+   *  build a per-turn grounding set for the factuality gate. Only what the
+   *  agent itself has seen belongs there: a subagent's own tool results come
+   *  without `output`, and a background subagent's report arrives as a second
+   *  `tool_use_end` for the call that launched it. */
   | { type: 'tool_use_end'; id: string; output?: string }
   /**
    * Liveness signal. Providers MUST yield this on every underlying SDK

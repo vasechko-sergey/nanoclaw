@@ -52,8 +52,22 @@ function joinTextParts(content: unknown): string {
  * Takes `unknown` rather than the SDK's message union deliberately: every
  * branch already narrows structurally, and the union is a moving target
  * across SDK versions.
+ *
+ * A subagent's message (`parent_tool_use_id` set) yields its tool boundaries
+ * and nothing else: what it writes is for the parent, not for the chat. The
+ * tool output stays out too — the parent never saw it, so it must not ground
+ * the parent's numbers; the report does that (createSubagentReportTracker).
  */
 export function translateSdkMessage(message: unknown): ProviderEvent[] {
+  const { parent_tool_use_id: parentId, ...own } = message as { parent_tool_use_id?: string | null };
+  if (parentId) {
+    return translateSdkMessage(own).flatMap((e): ProviderEvent[] => {
+      if (e.type === 'tool_use_start') return [e];
+      if (e.type === 'tool_use_end') return [{ type: 'tool_use_end', id: e.id }];
+      return [];
+    });
+  }
+
   const m = message as { type?: string; subtype?: string };
 
   if (m.type === 'system' && m.subtype === 'init') {
@@ -416,6 +430,43 @@ export function createToolExecutionTracker(): {
   };
 }
 
+/**
+ * A background subagent's Agent call returns "launched" at once. Its report
+ * reaches the parent later, in a notification the stream shows only as
+ * `task_notification`, so without this the numbers the parent took from the
+ * report would look invented to the factuality gate. The report is what the
+ * subagent wrote after its last tool call; when the CLI does not stream that
+ * text, the notification's summary stands in — the parent reads it as well.
+ */
+export function createSubagentReportTracker(): { onMessage: (message: unknown) => ProviderEvent[] } {
+  const reports = new Map<string, string[]>();
+  return {
+    onMessage: (message) => {
+      const m = message as {
+        type?: string;
+        subtype?: string;
+        parent_tool_use_id?: string | null;
+        message?: { content?: unknown };
+        tool_use_id?: string;
+        summary?: string;
+      };
+      if (m.type === 'assistant' && m.parent_tool_use_id && Array.isArray(m.message?.content)) {
+        for (const part of m.message.content as { type?: string; text?: string }[]) {
+          if (part.type === 'tool_use') reports.delete(m.parent_tool_use_id);
+          else if (part.type === 'text' && part.text) {
+            reports.set(m.parent_tool_use_id, [...(reports.get(m.parent_tool_use_id) ?? []), part.text]);
+          }
+        }
+      } else if (m.type === 'system' && m.subtype === 'task_notification' && m.tool_use_id) {
+        const output = reports.get(m.tool_use_id)?.join('\n') ?? m.summary;
+        reports.delete(m.tool_use_id);
+        return [{ type: 'tool_use_end', id: m.tool_use_id, output }];
+      }
+      return [];
+    },
+  };
+}
+
 function createPreCompactHook(assistantName?: string, onPreCompact?: () => void): HookCallback {
   return async (input) => {
     onPreCompact?.();
@@ -516,6 +567,7 @@ export class ClaudeProvider implements AgentProvider {
     // What the CLI is really executing, as opposed to tool calls merely
     // streamed — the watchdog's notion of "a tool is running".
     const tools = createToolExecutionTracker();
+    const subagentReports = createSubagentReportTracker();
     const toolUseIdOf = (input: unknown, id: string | undefined) => (input as { tool_use_id?: string }).tool_use_id ?? id;
 
     const instructions = input.systemContext?.instructions;
@@ -597,7 +649,7 @@ export class ClaudeProvider implements AgentProvider {
         // Yield activity for every SDK event so the poll loop knows the agent is working
         yield { type: 'activity' };
 
-        for (const event of translateSdkMessage(message)) {
+        for (const event of [...translateSdkMessage(message), ...subagentReports.onMessage(message)]) {
           tools.onEvent(event);
           yield event;
         }

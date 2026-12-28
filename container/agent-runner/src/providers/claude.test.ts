@@ -1,5 +1,14 @@
 import { test, it, expect, describe } from 'bun:test';
-import { createCompactionTracker, createToolExecutionTracker, extractToolResultText, translateSdkMessage } from './claude.js';
+import {
+  createCompactionTracker,
+  createSubagentReportTracker,
+  createToolExecutionTracker,
+  extractToolResultText,
+  translateSdkMessage,
+} from './claude.js';
+import type { ProviderEvent } from './types.js';
+import { extractDataNumbers } from '../verification/numbers.js';
+import { gateOutboundText } from '../verification/poll-gate.js';
 
 test('extractToolResultText reads a string content block', () => {
   expect(extractToolResultText('TRC20 fee: 0.80 USDT')).toBe('TRC20 fee: 0.80 USDT');
@@ -116,6 +125,149 @@ describe('translateSdkMessage — harness errors vs agent text', () => {
     expect(translateSdkMessage({ type: 'system', subtype: 'rate_limit_event' })).toEqual([
       { type: 'error', message: 'Rate limit', retryable: false, classification: 'quota' },
     ]);
+  });
+});
+
+/**
+ * A subagent's messages arrive in the parent's stream, told apart only by
+ * `parent_tool_use_id`. Shapes below are as the CLI sends them.
+ */
+describe('translateSdkMessage — subagent messages', () => {
+  const PARENT = 'toolu_agent';
+  const sub = (type: 'assistant' | 'user', content: unknown[], extra: object = {}): unknown => ({
+    type,
+    message: { content },
+    parent_tool_use_id: PARENT,
+    session_id: 's1',
+    ...extra,
+  });
+
+  it('a <message> block written by a subagent gives no event', () => {
+    const text = '<message to="owner">not from the agent</message>';
+    expect(translateSdkMessage(sub('assistant', [{ type: 'text', text }]))).toEqual([]);
+  });
+
+  it('its tool calls are still tracked, without the text beside them', () => {
+    const events = translateSdkMessage(
+      sub('assistant', [
+        { type: 'text', text: '<message to="owner">hi</message>' },
+        { type: 'tool_use', id: 'inner', name: 'Bash', input: {} },
+      ]),
+    );
+    expect(events).toEqual([{ type: 'tool_use_start', id: 'inner' }]);
+  });
+
+  it('its tool result closes the call but carries no output: the parent has not seen it', () => {
+    const events = translateSdkMessage(
+      sub('user', [{ type: 'tool_result', tool_use_id: 'inner', content: 'raw 142.37' }]),
+    );
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ type: 'tool_use_end', id: 'inner' });
+    expect((events[0] as { output?: string }).output).toBeUndefined();
+  });
+
+  it('a harness error inside a subagent is no notice to the chat', () => {
+    const events = translateSdkMessage(sub('assistant', [{ type: 'text', text: 'limit' }], { error: 'rate_limit' }));
+    expect(events).toEqual([]);
+  });
+
+  it('no result, init or status event comes out of a message that belongs to a subagent', () => {
+    for (const m of [
+      { type: 'result', subtype: 'success', result: '<message to="owner">x</message>' },
+      { type: 'system', subtype: 'init', session_id: 'other-session' },
+      { type: 'system', subtype: 'compact_boundary' },
+    ]) {
+      expect(translateSdkMessage({ ...m, parent_tool_use_id: PARENT })).toEqual([]);
+    }
+  });
+
+  it("the parent's own Agent result keeps its output — that is the report it received", () => {
+    const events = translateSdkMessage({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: PARENT, content: [{ type: 'text', text: 'depth 77.5' }] }] },
+      parent_tool_use_id: null,
+    });
+    expect(events).toEqual([{ type: 'tool_use_end', id: PARENT, output: 'depth 77.5' }]);
+  });
+});
+
+/**
+ * A background subagent's Agent call returns "launched" at once; the report
+ * reaches the parent later, in a notification the stream shows only as
+ * `task_notification`.
+ */
+describe('subagent report tracker', () => {
+  const text = (t: string, parent: string | null = 'agent-1'): unknown => ({
+    type: 'assistant',
+    message: { content: [{ type: 'text', text: t }] },
+    parent_tool_use_id: parent,
+  });
+  const toolUse = (parent = 'agent-1'): unknown => ({
+    type: 'assistant',
+    message: { content: [{ type: 'tool_use', id: 'inner', name: 'Bash', input: {} }] },
+    parent_tool_use_id: parent,
+  });
+  const done = (id: string, summary = 'Agent "look" completed'): unknown => ({
+    type: 'system',
+    subtype: 'task_notification',
+    tool_use_id: id,
+    status: 'completed',
+    summary,
+  });
+
+  it('hands over what the subagent wrote after its last tool call', () => {
+    const r = createSubagentReportTracker();
+    expect(r.onMessage(text('looking at 12.5'))).toEqual([]);
+    expect(r.onMessage(toolUse())).toEqual([]);
+    expect(r.onMessage(text('depth 77.5'))).toEqual([]);
+    expect(r.onMessage(text('tempo 2.4'))).toEqual([]);
+    expect(r.onMessage(done('agent-1'))).toEqual([
+      { type: 'tool_use_end', id: 'agent-1', output: 'depth 77.5\ntempo 2.4' },
+    ]);
+  });
+
+  it('keeps parallel subagents apart', () => {
+    const r = createSubagentReportTracker();
+    r.onMessage(text('one 11.5', 'agent-1'));
+    r.onMessage(text('two 22.5', 'agent-2'));
+    expect(r.onMessage(done('agent-2'))).toEqual([{ type: 'tool_use_end', id: 'agent-2', output: 'two 22.5' }]);
+    expect(r.onMessage(done('agent-1'))).toEqual([{ type: 'tool_use_end', id: 'agent-1', output: 'one 11.5' }]);
+  });
+
+  it('falls back to the summary, which the parent reads too', () => {
+    const r = createSubagentReportTracker();
+    expect(r.onMessage(done('agent-1', 'depth 77.5'))).toEqual([
+      { type: 'tool_use_end', id: 'agent-1', output: 'depth 77.5' },
+    ]);
+  });
+
+  it("ignores the agent's own text and notifications without a call", () => {
+    const r = createSubagentReportTracker();
+    expect(r.onMessage(text('mine 33.5', null))).toEqual([]);
+    expect(r.onMessage({ type: 'system', subtype: 'task_notification', summary: 'x' })).toEqual([]);
+  });
+
+  it('the gate accepts a number from the report and refuses one only the subagent has read', () => {
+    const r = createSubagentReportTracker();
+    const stream: unknown[] = [
+      toolUse(),
+      {
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 'inner', content: 'raw 142.37' }] },
+        parent_tool_use_id: 'agent-1',
+      },
+      text('depth 77.5'),
+      done('agent-1'),
+    ];
+    const grounding = new Set<string>();
+    for (const m of stream) {
+      const events: ProviderEvent[] = [...translateSdkMessage(m), ...r.onMessage(m)];
+      for (const e of events) {
+        if (e.type === 'tool_use_end' && e.output) for (const n of extractDataNumbers(e.output)) grounding.add(n);
+      }
+    }
+    expect(gateOutboundText('<message to="owner">глубина 77.5</message>', grounding).grounded).toBe(true);
+    expect(gateOutboundText('<message to="owner">глубина 142.37</message>', grounding).ungrounded).toEqual(['142.37']);
   });
 });
 
