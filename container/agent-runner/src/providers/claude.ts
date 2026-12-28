@@ -424,14 +424,12 @@ export function createToolExecutionTracker(): {
   onMessage: (message: unknown) => void;
   onEvent: (event: ProviderEvent) => void;
   isRunning: () => boolean;
-  openSubagents: () => number;
+  subagents: () => { seen: number; working: number };
 } {
   const running = new Map<string, string | undefined>(); // tool_use_id → the subagent that called it
   const openTasks = new Set<string>();
-  // A report reaches the parent with the parent's next request. Until then an
-  // answer it is already writing, or the empty result the CLI sends for reports
-  // that come in together, does not know of it.
-  const subagents = new Map<string, 'working' | 'reported' | 'heard'>();
+  const workingSubagents = new Set<string>();
+  let seenSubagents = 0;
   const drop = (gone: (agentId: string | undefined) => boolean) => {
     for (const [id, agentId] of running) if (gone(agentId)) running.delete(id);
   };
@@ -452,24 +450,24 @@ export function createToolExecutionTracker(): {
         tool_use_id?: string;
         patch?: { status?: string };
       };
-      if (m.type !== 'system') return;
-      if (m.subtype === 'status' && m.status === 'requesting') {
-        for (const [id, state] of subagents) if (state === 'reported') subagents.set(id, 'heard');
-      }
       const taskId = m.task_id;
-      if (!taskId) return;
+      if (m.type !== 'system' || !taskId) return;
       const over = m.subtype === 'task_updated' && FINAL_TASK_STATUSES.includes(m.patch?.status ?? '');
       if (m.subtype === 'task_started') {
         openTasks.add(taskId);
-        if (m.task_type === 'local_agent') subagents.set(taskId, 'working');
+        // Without a tool_use_id the agent did not call it: a slash command for
+        // a skill with `context: fork`, whose result is the answer itself.
+        if (m.task_type === 'local_agent' && m.tool_use_id) {
+          workingSubagents.add(taskId);
+          seenSubagents++;
+        }
       } else if (over || m.subtype === 'task_notification') {
         openTasks.delete(taskId);
         drop((agentId) => agentId === taskId);
-        // A resumed session first reports what the restart cut off. Of those
-        // tasks this query saw no start; a command comes with its tool_use_id,
-        // a subagent without.
-        const cutOff = !subagents.has(taskId) && m.status === 'stopped' && !m.tool_use_id;
-        if (cutOff || subagents.get(taskId) === 'working') subagents.set(taskId, 'reported');
+        workingSubagents.delete(taskId);
+        // A resumed session first reports what the restart cut off: a command
+        // with its tool_use_id, a subagent without.
+        if (m.status === 'stopped' && !m.tool_use_id) seenSubagents++;
       }
     },
     onEvent: (event) => {
@@ -477,7 +475,7 @@ export function createToolExecutionTracker(): {
       else if (event.type === 'result') drop((agentId) => !agentId || !openTasks.has(agentId));
     },
     isRunning: () => running.size > 0,
-    openSubagents: () => [...subagents.values()].filter((state) => state !== 'heard').length,
+    subagents: () => ({ seen: seenSubagents, working: workingSubagents.size }),
   };
 }
 
@@ -534,8 +532,19 @@ export async function* translateStream(
 ): AsyncGenerator<ProviderEvent> {
   const subagentReports = createSubagentReportTracker();
   let messageCount = 0;
+  let requested = false;
   for await (const message of messages) {
     if (isAborted()) return;
+    // The CLI's own word that no turn is queued and no background subagent
+    // runs. Passed on only where subagents make it matter, and not before the
+    // first request: a resumed session deals with the notices about what a
+    // restart cut off first, and may be idle before it has read the prompt.
+    const { subtype, state, status } = message as { subtype?: string; state?: string; status?: string };
+    if (subtype === 'session_state_changed') {
+      if (state === 'idle' && requested && tools.subagents().seen > 0) yield { type: 'idle' };
+      continue;
+    }
+    if (subtype === 'status' && status === 'requesting') requested = true;
     compaction.onMessage();
     tools.onMessage(message);
     messageCount++;
@@ -633,6 +642,8 @@ export class ClaudeProvider implements AgentProvider {
     this.env = {
       ...(options.env ?? {}),
       CLAUDE_CODE_AUTO_COMPACT_WINDOW,
+      // Opt-in for `session_state_changed`, see translateStream.
+      CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
     };
   }
 
@@ -728,7 +739,7 @@ export class ClaudeProvider implements AgentProvider {
       events: translateStream(sdkResult, { tools, compaction, isAborted: () => aborted }),
       isBusy: compaction.isBusy,
       toolsExecuting: tools.isRunning,
-      openSubagents: tools.openSubagents,
+      subagents: tools.subagents,
       abort: () => {
         aborted = true;
         stream.end();

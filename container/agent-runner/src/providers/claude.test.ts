@@ -285,7 +285,9 @@ it('translateStream — an agent that starts no subagent gets the events it alwa
   const description = 'Check that depth is 142.37';
   const task = { type: 'system', task_id: 'b1', tool_use_id: 'toolu_bash' };
   const own = (type: string, content: unknown[]) => ({ type, message: { content }, parent_tool_use_id: null });
+  const state = (state: string) => ({ type: 'system', subtype: 'session_state_changed', state });
   const events = await collect([
+    state('running'),
     { type: 'system', subtype: 'init', session_id: 's1' },
     own('assistant', [{ type: 'text', text: 'checking' }]),
     own('assistant', [{ type: 'tool_use', id: 'toolu_bash', name: 'Bash', input: { command: 'sleep 5', description } }]),
@@ -295,6 +297,7 @@ it('translateStream — an agent that starts no subagent gets the events it alwa
     { type: 'stream_event', event: { type: 'message_start' }, parent_tool_use_id: null },
     own('assistant', [{ type: 'text', text: 'done' }]),
     { type: 'result', subtype: 'success', is_error: false, result: 'done' },
+    state('idle'),
   ]);
 
   expect(events.filter((e) => e.type === 'activity')).toHaveLength(9);
@@ -307,6 +310,17 @@ it('translateStream — an agent that starts no subagent gets the events it alwa
     { type: 'assistant_text', text: 'done' },
     { type: 'result', text: 'done', isError: false },
   ]);
+});
+
+it('translateStream — with a subagent, the CLI becoming idle is an event', async () => {
+  const task = { type: 'system', task_id: 'a1', tool_use_id: 'toolu_agent', task_type: 'local_agent' };
+  const events = await collect([
+    { type: 'system', subtype: 'session_state_changed', state: 'running' },
+    { type: 'system', subtype: 'status', status: 'requesting' },
+    { ...task, subtype: 'task_started' },
+    { type: 'system', subtype: 'session_state_changed', state: 'idle' },
+  ]);
+  expect(events).toEqual([{ type: 'activity' }, { type: 'activity' }, { type: 'idle' }]);
 });
 
 /**
@@ -426,39 +440,34 @@ describe('tool execution tracker', () => {
     });
   });
 
-  describe('open subagents', () => {
+  describe('subagents', () => {
     const started = { type: 'system', subtype: 'task_started', task_id: 'a1', tool_use_id: 'toolu_a1', task_type: 'local_agent' };
-    const notified = { type: 'system', subtype: 'task_notification', task_id: 'a1', status: 'completed' };
-    const requesting = { type: 'system', subtype: 'status', status: 'requesting' };
+    const notified = { type: 'system', subtype: 'task_notification', task_id: 'a1', tool_use_id: 'toolu_a1', status: 'completed' };
 
-    it('one is open until a request of the parent has carried its report', () => {
+    it('count when they start and work until their task is over, again when they are resumed', () => {
       const t = createToolExecutionTracker();
-      expect(t.openSubagents()).toBe(0);
+      expect(t.subagents()).toEqual({ seen: 0, working: 0 });
       t.onMessage(started);
-      t.onMessage(requesting);
-      expect(t.openSubagents()).toBe(1);
-      t.onMessage(notified);
-      t.onMessage({ type: 'system', subtype: 'status', status: 'compacting' });
-      expect(t.openSubagents()).toBe(1);
-      t.onMessage(requesting);
-      expect(t.openSubagents()).toBe(0);
-    });
-
-    it('a late second notice does not open it again, a new start does', () => {
-      const t = createToolExecutionTracker();
-      t.onMessage(started);
+      expect(t.subagents()).toEqual({ seen: 1, working: 1 });
       t.onMessage({ type: 'system', subtype: 'task_updated', task_id: 'a1', patch: { status: 'killed' } });
-      t.onMessage(requesting);
       t.onMessage({ ...notified, status: 'stopped' });
-      expect(t.openSubagents()).toBe(0);
-      t.onMessage(started);
-      expect(t.openSubagents()).toBe(1);
+      expect(t.subagents()).toEqual({ seen: 1, working: 0 });
+      t.onMessage({ ...started, tool_use_id: 'toolu_send_message' });
+      expect(t.subagents()).toEqual({ seen: 2, working: 1 });
     });
 
-    it('commands do not count', () => {
+    it('a notice about one that a restart cut off counts as well', () => {
       const t = createToolExecutionTracker();
-      t.onMessage({ ...started, task_id: 'b1', task_type: 'local_bash' });
-      expect(t.openSubagents()).toBe(0);
+      t.onMessage({ type: 'system', subtype: 'task_notification', task_id: 'a1', status: 'stopped' });
+      expect(t.subagents()).toEqual({ seen: 1, working: 0 });
+    });
+
+    it('commands do not count, nor what the CLI starts without a call of the agent', () => {
+      const t = createToolExecutionTracker();
+      t.onMessage({ ...started, task_type: 'local_bash' });
+      t.onMessage({ ...notified, status: 'stopped' });
+      t.onMessage({ ...started, tool_use_id: undefined });
+      expect(t.subagents()).toEqual({ seen: 0, working: 0 });
     });
   });
 

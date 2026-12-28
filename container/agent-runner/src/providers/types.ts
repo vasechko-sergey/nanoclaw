@@ -97,12 +97,13 @@ export interface AgentQuery {
   toolsExecuting?(): boolean;
 
   /**
-   * How many subagents still owe the agent something: they are at work, or
-   * their report has not been part of a model request yet. A `result` that
-   * arrives meanwhile does not end the work on the message that started them.
-   * Optional: a provider without background subagents omits it.
+   * The subagents of this query. `seen` grows with each one that starts, and
+   * with each notice about one that a restart cut off; `working` is how many
+   * are still at work. Their reports reach the agent in turns of their own, so
+   * a `result` does not end the work on a message they were started for: the
+   * `idle` event does. Optional: a provider without subagents omits it.
    */
-  openSubagents?(): number;
+  subagents?(): { seen: number; working: number };
 }
 
 export type ProviderEvent =
@@ -112,6 +113,11 @@ export type ProviderEvent =
   // undefined for providers that don't report it. Callers must not infer a
   // failure from the text alone (see isTransientApiError).
   | { type: 'result'; text: string | null; isError?: boolean }
+  /**
+   * No turn runs, none is queued and no subagent is at work: every report has
+   * been answered. Only sent once the query has seen a subagent.
+   */
+  | { type: 'idle' }
   | { type: 'error'; message: string; retryable: boolean; classification?: string }
   | { type: 'progress'; message: string }
   | { type: 'status_msg'; text: string; level: 'info' | 'warning' | 'error'; kind?: string }

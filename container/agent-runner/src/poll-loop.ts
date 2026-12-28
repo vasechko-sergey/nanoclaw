@@ -1065,16 +1065,23 @@ export async function processQuery(
   // decision below reflects only what THIS turn delivered to the user.
   resetUserFacingDispatch();
 
-  // The first `heldRows` rows of the batch are the ones a background subagent
-  // may still be working for: all that were in it when the last one started.
-  // They complete with the turn that knows every report. Until then their
-  // claim is all that lets the host redo the work if this container dies.
+  // The first `heldRows` rows of the batch are the ones a subagent may be
+  // working for: all that were in it when the last one started. They complete
+  // when the provider is idle, not with a `result`: a report waits its turn
+  // behind whatever was queued before it. Until then their claim is all that
+  // lets the host redo the work if this container dies.
   let heldRows = 0;
-  let openSubagents = 0;
+  let subagentsSeen = 0;
+  const subagentsWorking = () => (query.subagents?.().working ?? 0) > 0;
+  // The last turn has ended and nothing is known to follow it.
+  const turnsOver = () => resultReceived && !(heldRows > 0 && subagentsWorking());
 
   // The query is over and the request is not answered.
   const endUnanswered = () => {
-    const delivered = openSubagents > 0 ? 0 : getUserFacingDispatchCount();
+    // What went out does not answer the held rows while a subagent works, and
+    // may be the answer to a message that came after them.
+    const unrelated = heldRows > 0 && (subagentsWorking() || batchIds.length > heldRows);
+    const delivered = unrelated ? 0 : getUserFacingDispatchCount();
     const tries = maxTries(batchIds);
     streamStalled = true;
     // Nothing reached the user and retries are left: hand the batch back
@@ -1168,7 +1175,7 @@ export async function processQuery(
         //     the stream open with no further events. Break silently —
         //     the user already has the agent's full answer, the fallback
         //     message would just confuse them.
-        if (resultReceived && heldRows === 0) {
+        if (turnsOver()) {
           log(`Stream idle ${idleMs}ms after result — ending turn cleanly`);
           watchdogFired = true;
           // A follow-up push after the turn's result may have streamed a block
@@ -1217,17 +1224,14 @@ export async function processQuery(
       // loop iteration requests the following event.
       pendingNext = null;
       if (next.done) {
-        if (heldRows > 0) endUnanswered();
+        if (heldRows > 0 && !turnsOver()) endUnanswered();
         break;
       }
       const event = next.value;
 
-      const open = query.openSubagents?.() ?? 0;
-      if (open > openSubagents) heldRows = batchIds.length;
-      // The last report is in, the answer starts here: like after a follow-up,
-      // only what goes out from now on counts as delivered.
-      else if (open === 0 && openSubagents > 0) resetUserFacingDispatch();
-      openSubagents = open;
+      const seen = query.subagents?.().seen ?? 0;
+      if (seen > subagentsSeen) heldRows = batchIds.length;
+      subagentsSeen = seen;
 
       handleEvent(event, routing);
       // Partial-message streaming makes this loop run per token chunk; the
@@ -1259,6 +1263,20 @@ export async function processQuery(
         // effectively orphaned and the next message started a blank
         // Claude session with no prior context.
         setContinuation(providerName, event.continuation);
+        // Each turn starts with an `init`. One with a subagent's report starts
+        // without a push, so do here what the push does for the others.
+        if (heldRows > 0) {
+          resultReceived = false;
+          resetUserFacingDispatch();
+        }
+      } else if (event.type === 'idle') {
+        if (heldRows > 0) {
+          heldRows = 0;
+          // Unless a correction was pushed after the result: then its turn is
+          // the answer, and only what goes out in it counts.
+          if (resultReceived) markCompleted(batchIds);
+          else resetUserFacingDispatch();
+        }
       } else if (event.type === 'status_msg') {
         writeMessageOut({
           id: generateId(),
@@ -1340,7 +1358,6 @@ export async function processQuery(
         // error_during_execution) with an unclosed <message> still buffered
         // completed the row with nothing delivered and no retry.
         resultReceived = true;
-        if (openSubagents === 0) heldRows = 0;
         // Each `result` ends a turn. Clear any orphan tool ids — the SDK
         // should always pair tool_use with tool_result before result, but
         // a misbehaving provider that drops the end event would otherwise
@@ -1573,9 +1590,9 @@ export async function processQuery(
           }
           // Salvage delivered, or the turn legitimately produced nothing (an
           // a2a ack, a no-reply-needed message) — either way the turn is done.
-          // Not so while subagents are open: then an empty result can stand for
-          // a report alone, with the user's question still waiting.
-          if (openSubagents === 0 || getUserFacingDispatchCount() > 0) markCompleted(batchIds.slice(heldRows));
+          // Not so while rows are held: then an empty result can stand for a
+          // report alone, with the user's question still waiting.
+          if (heldRows === 0 || getUserFacingDispatchCount() > 0) markCompleted(batchIds.slice(heldRows));
           if (turnRejects.length > 0) {
             // Dropped rather than nudged, deliberately: pushing a nudge would
             // re-arm the watchdog against a query that may already be dead,

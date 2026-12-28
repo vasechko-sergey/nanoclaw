@@ -2736,9 +2736,10 @@ describe("a background subagent's tool after the parent's result", () => {
  * A background subagent works on after the parent's `result`. A row completed
  * at that point is due nowhere: if the container dies, the host wakes nobody
  * and the work is gone without a word. So the rows a subagent may be working
- * for stay claimed until a turn that knows its report has ended.
+ * for stay claimed until the CLI says that it is idle: no subagent at work, no
+ * report waiting for its turn.
  *
- * The message orders below are the ones the CLI sends (2.1.280 and 2.1.351).
+ * The message orders are the ones the CLI sends (2.1.280 and 2.1.351 alike).
  */
 describe('a message stays open while subagents still work for it', () => {
   const routing: RoutingContext = { platformId: 'tg-1', channelType: 'telegram', threadId: null, inReplyTo: null };
@@ -2758,26 +2759,34 @@ describe('a message stays open while subagents still work for it', () => {
     delete process.env.NANOCLAW_STREAM_IDLE_TIMEOUT_MS;
   });
 
-  const started = (id: string, task_type = 'local_agent') => ({
+  const started = (id: string, extra: object = { task_type: 'local_agent', tool_use_id: `toolu_${id}` }) => ({
     type: 'system',
     subtype: 'task_started',
     task_id: id,
-    tool_use_id: `toolu_${id}`,
-    task_type,
+    ...extra,
   });
   const ended = (id: string) => [
     { type: 'system', subtype: 'task_updated', task_id: id, patch: { status: 'completed', end_time: 1 } },
     { type: 'system', subtype: 'task_notification', task_id: id, tool_use_id: `toolu_${id}`, status: 'completed' },
   ];
+  const cutOff = (id: string) => ({ type: 'system', subtype: 'task_notification', task_id: id, status: 'stopped' });
+  const state = (state: string) => ({ type: 'system', subtype: 'session_state_changed', state });
+  const init = { type: 'system', subtype: 'init', session_id: 's1' };
   const requesting = { type: 'system', subtype: 'status', status: 'requesting' };
-  const says = (text: string) => ({
+  const turn = [init, requesting];
+  const says = (text: string, extra: object = {}) => ({
     type: 'result',
     subtype: 'success',
     is_error: false,
+    num_turns: 1,
     result: `<message to="family">${text}</message>`,
+    ...extra,
   });
-  // Reports that come in together: all but the last get a turn without a model call.
-  const emptyResult = { type: 'result', subtype: 'success', is_error: false, num_turns: 0, result: '' };
+  // The turn of a report. Reports that come in together: all but the last get
+  // a turn without a request, and the last one's request carries them all.
+  const own = { origin: { kind: 'task-notification' } };
+  const emptyTurn = [init, { type: 'result', subtype: 'success', is_error: false, num_turns: 0, result: '', ...own }];
+  const idle = state('idle');
 
   const ack = (id: string) =>
     (
@@ -2785,6 +2794,7 @@ describe('a message stays open while subagents still work for it', () => {
         | { status: string }
         | undefined
     )?.status;
+  const acks = (...ids: string[]) => ids.map((id) => `${id} ${ack(id)}`).join(', ');
   const outText = () =>
     (getOutboundDb().prepare('SELECT content FROM messages_out ORDER BY seq').all() as { content: string }[])
       .map((r) => r.content)
@@ -2809,7 +2819,7 @@ describe('a message stays open while subagents still work for it', () => {
           aborted = true;
         },
         toolsExecuting: tools.isRunning,
-        openSubagents: tools.openSubagents,
+        subagents: tools.subagents,
         events: translateStream(script(ask), {
           tools,
           compaction: createCompactionTracker(),
@@ -2826,188 +2836,197 @@ describe('a message stays open while subagents still work for it', () => {
     );
   }
 
+  type Script = (ask: (id: string) => Promise<void>, see: (...ids: string[]) => void) => AsyncGenerator<unknown>;
+  /** name → [script, what `see` finds] */
+  const orders: Record<string, [Script, string[]]> = {
+    'two reports come in together': [
+      async function* (_ask, see) {
+        yield* [...turn, started('a1'), started('a2'), requesting, says('Смотрю')];
+        see('m1');
+        yield* [...ended('a1'), ...ended('a2'), ...emptyTurn];
+        see('m1');
+        yield* turn;
+        see('m1');
+        yield* [says('Разбор готов', own), idle];
+        see('m1');
+      },
+      ['m1 processing', 'm1 processing', 'm1 processing', 'm1 completed'],
+    ],
+    'a report comes in while a question is being answered': [
+      async function* (ask, see) {
+        yield* [...turn, started('a1'), requesting, says('Смотрю')];
+        await ask('m2');
+        yield* [...turn, ...ended('a1'), says('Ответ на вопрос')];
+        see('m1', 'm2');
+        yield* [...turn, says('Разбор готов', own), idle];
+        see('m1', 'm2');
+      },
+      ['m1 processing, m2 completed', 'm1 completed, m2 completed'],
+    ],
+    'a question was queued before the report': [
+      async function* (ask, see) {
+        yield* [...turn, started('a1'), requesting];
+        await ask('m2');
+        yield* [...ended('a1'), says('Смотрю')];
+        yield* [...turn, says('Ответ на вопрос')];
+        see('m1');
+        yield* turn;
+        see('m1');
+        yield* [says('Разбор готов', own), idle];
+        see('m1', 'm2');
+      },
+      ['m1 processing', 'm1 processing', 'm1 completed, m2 completed'],
+    ],
+    'a question was queued between two reports': [
+      async function* (ask, see) {
+        yield* [...turn, started('a1'), started('a2'), requesting, ...ended('a1')];
+        await ask('m2');
+        yield* [...ended('a2'), says('Смотрю')];
+        yield* [...turn, says('Первый разбор', own)];
+        see('m1');
+        yield* [...turn, says('Ответ на вопрос')];
+        see('m1');
+        yield* [...turn, says('Второй разбор', own), idle];
+        see('m1', 'm2');
+      },
+      ['m1 processing', 'm1 processing', 'm1 completed, m2 completed'],
+    ],
+    'the parent takes a report in between two tool calls': [
+      async function* (ask, see) {
+        yield* [...turn, started('a1'), requesting, says('Смотрю')];
+        await ask('m2');
+        yield* [...turn, ...ended('a1'), requesting, says('Ответ и разбор'), idle];
+        see('m1', 'm2');
+      },
+      ['m1 completed, m2 completed'],
+    ],
+    'a second message gets a subagent of its own': [
+      async function* (ask, see) {
+        yield* [...turn, started('a1'), requesting, says('Смотрю')];
+        await ask('m2');
+        yield* [...turn, started('a2'), requesting, says('И это смотрю')];
+        see('m1', 'm2');
+        yield* [...ended('a1'), ...turn, says('Первый разбор', own)];
+        see('m1', 'm2');
+        yield* [...ended('a2'), ...turn, says('Второй разбор', own), idle];
+        see('m1', 'm2');
+      },
+      ['m1 processing, m2 processing', 'm1 processing, m2 processing', 'm1 completed, m2 completed'],
+    ],
+    'a restart cut two subagents off': [
+      async function* (_ask, see) {
+        yield* [cutOff('a1'), cutOff('a2'), state('running'), ...emptyTurn];
+        see('m1');
+        yield* [...turn, started('a3'), requesting, says('Смотрю ещё раз')];
+        see('m1');
+        yield* [...ended('a3'), ...turn, says('Разбор готов', own), idle];
+        see('m1');
+      },
+      ['m1 processing', 'm1 processing', 'm1 completed'],
+    ],
+    'a restart cut one off, and the CLI was idle before it had read the prompt': [
+      async function* (_ask, see) {
+        yield* [cutOff('a1'), state('running'), ...emptyTurn, idle];
+        see('m1');
+        yield* [state('running'), ...turn];
+        see('m1');
+        yield* [says('Разбор готов'), idle];
+        see('m1');
+      },
+      ['m1 processing', 'm1 processing', 'm1 completed'],
+    ],
+  };
+
   for (const gateOn of [false, true]) {
     describe(gateOn ? 'with the factuality gate' : 'without the factuality gate', () => {
-      it('through the acknowledgement and the empty result, until the review is out', async () => {
-        const seen: (string | undefined)[] = [];
-        await run(async function* () {
-          yield started('a1');
-          yield started('a2');
-          yield requesting;
-          yield says('Смотрю');
-          seen.push(ack('m1'));
-          yield* ended('a1');
-          yield* ended('a2');
-          seen.push(ack('m1'));
-          yield emptyResult;
-          seen.push(ack('m1'));
-          yield requesting;
-          seen.push(ack('m1'));
-          yield says('Разбор готов');
-          seen.push(ack('m1'));
-        }, gateOn);
-        expect(seen).toEqual(['processing', 'processing', 'processing', 'processing', 'completed']);
-      });
-
-      it('while a question asked meanwhile is answered and completed on its own', async () => {
-        const seen: unknown[] = [];
-        await run(async function* (ask) {
-          yield started('a1');
-          yield requesting;
-          yield says('Смотрю');
-          await ask('m2');
-          yield requesting;
-          // The report comes in while the answer is being written: the answer
-          // does not know of it, its own turn follows.
-          yield* ended('a1');
-          yield says('Ответ на вопрос');
-          seen.push([ack('m1'), ack('m2')]);
-          yield requesting;
-          yield says('Разбор готов');
-          seen.push([ack('m1'), ack('m2')]);
-        }, gateOn);
-        expect(seen).toEqual([
-          ['processing', 'completed'],
-          ['completed', 'completed'],
-        ]);
-      });
+      for (const [name, [script, expected]] of Object.entries(orders)) {
+        it(name, async () => {
+          const seen: string[] = [];
+          const result = await run((ask) => script(ask, (...ids) => seen.push(acks(...ids))), gateOn);
+          expect(seen).toEqual(expected);
+          expect(result.streamStalled).toBeFalsy();
+        });
+      }
     });
   }
 
   it('a question that is still waiting is not completed by an empty result', async () => {
     let atEmptyResult: string | undefined;
     await run(async function* (ask) {
-      yield started('a1');
-      yield started('a2');
-      yield requesting;
-      yield says('Смотрю');
+      yield* [...turn, started('a1'), started('a2'), requesting, says('Смотрю')];
+      yield* [...ended('a1'), ...ended('a2')];
       await ask('m2');
-      yield* ended('a1');
-      yield* ended('a2');
-      yield emptyResult;
+      yield* emptyTurn;
       atEmptyResult = ack('m2');
-      yield requesting;
-      yield says('Разбор и ответ');
+      yield* [...turn, says('Разбор', own), ...turn, says('Ответ'), idle];
     });
     expect(atEmptyResult).toBe('processing');
     expect(ack('m2')).toBe('completed');
   });
 
-  it('a report the parent took in between two tool calls gets no turn of its own', async () => {
-    await run(async function* (ask) {
-      yield started('a1');
-      yield requesting;
-      yield says('Смотрю');
-      await ask('m2');
-      yield requesting;
-      yield* ended('a1');
-      yield requesting; // the next model call of the same turn carries the report
-      yield says('Ответ и разбор');
-      expect([ack('m1'), ack('m2')]).toEqual(['completed', 'completed']);
-    });
-  });
-
-  it('a second message with a subagent of its own waits as well', async () => {
-    const seen: unknown[] = [];
-    await run(async function* (ask) {
-      yield started('a1');
-      yield requesting;
-      yield says('Смотрю');
-      await ask('m2');
-      yield requesting;
-      yield started('a2');
-      yield requesting;
-      yield says('И это смотрю');
-      seen.push([ack('m1'), ack('m2')]);
-      yield* ended('a1');
-      yield requesting;
-      yield says('Первый разбор');
-      seen.push([ack('m1'), ack('m2')]);
-      yield* ended('a2');
-      yield requesting;
-      yield says('Второй разбор');
-      seen.push([ack('m1'), ack('m2')]);
-    });
-    expect(seen).toEqual([
-      ['processing', 'processing'],
-      ['processing', 'processing'],
-      ['completed', 'completed'],
-    ]);
-  });
-
-  it('after a restart: the notice about the subagents that were cut off completes nothing', async () => {
-    const seen: (string | undefined)[] = [];
+  it('a review the gate sent back is not the answer yet', async () => {
+    let afterBounce: string | undefined;
     await run(async function* () {
-      yield { type: 'system', subtype: 'task_notification', task_id: 'a1', status: 'stopped' };
-      yield { type: 'system', subtype: 'task_notification', task_id: 'a2', status: 'stopped' };
-      yield emptyResult;
-      seen.push(ack('m1'));
-      yield requesting;
-      yield started('a3');
-      yield requesting;
-      yield says('Смотрю ещё раз');
-      seen.push(ack('m1'));
-      yield* ended('a3');
-      yield requesting;
-      yield says('Разбор готов');
-      seen.push(ack('m1'));
-    });
-    expect(seen).toEqual(['processing', 'processing', 'completed']);
+      yield* [...turn, started('a1'), requesting, says('Смотрю'), ...ended('a1')];
+      yield* [...turn, says('Глубина 142.37', own), idle];
+      afterBounce = ack('m1');
+      yield* [...turn, says('Глубину не проверить'), idle];
+    }, true);
+    expect(afterBounce).toBe('processing');
+    expect(ack('m1')).toBe('completed');
   });
 
   describe('when the query ends before the review', () => {
     const quiet = () => new Promise((r) => setTimeout(r, 600));
-    const endings: Record<string, () => AsyncGenerator<unknown>> = {
+    const launch = [...turn, started('a1'), requesting, says('Смотрю')];
+    const endings: Record<string, (ask: (id: string) => Promise<void>) => AsyncGenerator<unknown>> = {
       'the idle limit, a subagent never reports': async function* () {
-        yield started('a1');
-        yield requesting;
-        yield says('Смотрю');
+        yield* launch;
         await quiet();
       },
       'the idle limit, the turn with the report stalls': async function* () {
-        yield started('a1');
-        yield requesting;
-        yield says('Смотрю');
-        yield* ended('a1');
-        yield requesting;
+        yield* [...launch, ...ended('a1'), ...turn];
+        await quiet();
+      },
+      'the idle limit, the turn after a bounce stalls': async function* () {
+        yield* [...launch, ...ended('a1'), ...turn, { ...says('', own), result: 'разбор без обёртки' }, idle, ...turn];
         await quiet();
       },
       'the stream closes': async function* () {
-        yield started('a1');
-        yield requesting;
-        yield says('Смотрю');
+        yield* launch;
+      },
+      'the stream closes in the turn with the report': async function* () {
+        yield* [...launch, ...ended('a1'), ...turn];
       },
     };
 
     for (const [name, script] of Object.entries(endings)) {
       it(`${name}: goes back to the host twice, then the user is told`, async () => {
         process.env.NANOCLAW_STREAM_IDLE_TIMEOUT_MS = '150';
-        const first = await run(script);
+        const first = await run(script, true);
         expect(first.streamStalled).toBe(true); // the caller exits without completing
         expect(ack('m1')).toBe('processing');
         expect(outText()).not.toContain('stream stalled');
 
         getInboundDb().prepare("UPDATE messages_in SET tries = 2 WHERE id = 'm1'").run();
-        await run(script);
+        await run(script, true);
         expect(ack('m1')).toBe('completed');
         expect(outText()).toContain('stream stalled');
       });
     }
   });
 
+  const streams = (text: string) => ({
+    type: 'assistant',
+    message: { content: [{ type: 'text', text: `<message to="family">${text}</message>` }] },
+    parent_tool_use_id: null,
+  });
+
   it('a review that went out before the stream stalled is not asked for again', async () => {
-    process.env.NANOCLAW_STREAM_IDLE_TIMEOUT_MS = '150';
     await run(async function* () {
-      yield started('a1');
-      yield requesting;
-      yield says('Смотрю');
-      yield* ended('a1');
-      yield requesting;
-      yield {
-        type: 'assistant',
-        message: { content: [{ type: 'text', text: '<message to="family">Разбор готов</message>' }] },
-        parent_tool_use_id: null,
-      };
+      yield* [...turn, started('a1'), requesting, says('Смотрю'), ...ended('a1'), ...turn, streams('Разбор готов')];
+      process.env.NANOCLAW_STREAM_IDLE_TIMEOUT_MS = '150';
+      yield { type: 'system', subtype: 'status', status: null };
       await new Promise((r) => setTimeout(r, 600));
     });
     expect(outText()).toContain('Разбор готов');
@@ -3015,40 +3034,67 @@ describe('a message stays open while subagents still work for it', () => {
     expect(ack('m1')).toBe('completed');
   });
 
+  it('what went out may be the answer to a question instead: then the review is asked for again', async () => {
+    const result = await run(async function* (ask) {
+      yield* [...turn, started('a1'), requesting];
+      await ask('m2');
+      yield* [...ended('a1'), says('Смотрю'), ...turn, streams('Ответ на вопрос')];
+      process.env.NANOCLAW_STREAM_IDLE_TIMEOUT_MS = '150';
+      yield { type: 'system', subtype: 'status', status: null };
+      await new Promise((r) => setTimeout(r, 600));
+    });
+    expect(result.streamStalled).toBe(true);
+    expect(ack('m1')).toBe('processing');
+  });
+
   it('an overloaded API in the turn with the report leaves the message to the host', async () => {
     const result = await run(async function* () {
-      yield started('a1');
-      yield requesting;
-      yield says('Смотрю');
-      yield* ended('a1');
-      yield requesting;
-      yield { type: 'result', subtype: 'success', is_error: true, result: 'API Error: 529 overloaded' };
+      yield* [...turn, started('a1'), requesting, says('Смотрю'), ...ended('a1'), ...turn];
+      yield { type: 'result', subtype: 'success', is_error: true, result: 'API Error: 529 overloaded', ...own };
     });
     expect(result.transientError).toBe(true);
     expect(ack('m1')).toBe('processing');
   });
 
+  it('a CLI that never says it is idle: completed after the silence, not asked for again', async () => {
+    let atReview: string | undefined;
+    process.env.NANOCLAW_STREAM_IDLE_TIMEOUT_MS = '150';
+    const result = await run(async function* () {
+      yield* [...turn, started('a1'), requesting, says('Смотрю'), ...ended('a1'), ...turn, says('Разбор готов', own)];
+      atReview = ack('m1');
+      await new Promise((r) => setTimeout(r, 600));
+    });
+    expect(atReview).toBe('processing');
+    expect(result.streamStalled).toBeFalsy(); // the caller completes the batch
+    expect(outText()).not.toContain('stream stalled');
+  });
+
   describe('and nothing changes for an agent without subagents', () => {
-    it('a command left running in the background holds nothing', async () => {
-      let atResult: string | undefined;
+    const atResult = async (...messages: unknown[]) => {
+      let status: string | undefined;
       const result = await run(async function* () {
-        yield started('b1', 'local_bash');
-        yield requesting;
-        yield says('Запустил');
-        atResult = ack('m1');
+        yield* messages;
+        status = ack('m1');
+        yield idle;
       });
-      expect(atResult).toBe('completed');
       expect(result.streamStalled).toBeFalsy();
+      return status;
+    };
+
+    it('a command left running in the background holds nothing', async () => {
+      const command = started('b1', { task_type: 'local_bash', tool_use_id: 'toolu_b1' });
+      expect(await atResult(...turn, command, requesting, says('Запустил'))).toBe('completed');
     });
 
     it('nor does the notice about a command that a restart cut off', async () => {
-      let atResult: string | undefined;
-      await run(async function* () {
-        yield { type: 'system', subtype: 'task_notification', task_id: 'b1', tool_use_id: 'toolu_b1', status: 'stopped' };
-        yield emptyResult;
-        atResult = ack('m1');
-      });
-      expect(atResult).toBe('completed');
+      expect(await atResult({ ...cutOff('b1'), tool_use_id: 'toolu_b1' }, ...emptyTurn)).toBe('completed');
+    });
+
+    it('nor a skill in a fork of its own that a slash command starts', async () => {
+      // The CLI runs it itself: no call of the agent's, no request afterwards.
+      const fork = started('a1', { task_type: 'local_agent' });
+      const over = { type: 'system', subtype: 'task_notification', task_id: 'a1', status: 'completed' };
+      expect(await atResult(init, fork, over, says('Ответ навыка', { num_turns: 0 }))).toBe('completed');
     });
   });
 });
