@@ -2,7 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   buildMounts,
@@ -12,6 +12,7 @@ import {
   resolveProviderName,
 } from './container-runner.js';
 import { DATA_DIR, GROUPS_DIR, OWNER_PERSON_KEY } from './config.js';
+import { log } from './log.js';
 import { initTestDb, closeDb, runMigrations, createAgentGroup, createSession } from './db/index.js';
 import { initSessionFolder, openOutboundDbRw, outboundDbPath, sessionDir } from './session-manager.js';
 import type { Session } from './types.js';
@@ -393,8 +394,6 @@ describe('buildMounts owner isolation', () => {
     const linksDir = path.join(DATA_DIR, 'user-memory', 'isomnt', ISO_FOLDER, '.claude', 'agents');
     const codeSkills = path.join(process.cwd(), 'agents', ISO_FOLDER, 'skills');
     const groupSkills = path.join(GROUPS_DIR, ISO_FOLDER, 'skills');
-    const sharedSkill = 'test-iso-shared-skill';
-    const sharedSkillDir = path.join(process.cwd(), 'container', 'skills', sharedSkill);
 
     function writeSkill(dir: string, ...agentFiles: string[]) {
       fs.mkdirSync(path.join(dir, 'agents'), { recursive: true });
@@ -403,7 +402,21 @@ describe('buildMounts owner isolation', () => {
     }
     const target = (name: string) => fs.readlinkSync(path.join(linksDir, name));
 
-    afterEach(() => fs.rmSync(sharedSkillDir, { recursive: true, force: true }));
+    /** A throwaway project root, so no test skill lands in the real container/skills. */
+    function tempProject() {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nclaw-skills-'));
+      vi.spyOn(process, 'cwd').mockReturnValue(root);
+      return {
+        shared: (skill: string) => path.join(root, 'container', 'skills', skill),
+        own: (skill: string) => path.join(root, 'agents', ISO_FOLDER, 'skills', skill),
+      };
+    }
+
+    afterEach(() => {
+      const cwd = process.cwd();
+      vi.restoreAllMocks();
+      if (cwd !== process.cwd()) fs.rmSync(cwd, { recursive: true, force: true });
+    });
 
     it('links <skill>/agents/*.md by container path, and nothing but .md files', () => {
       writeSkill(path.join(codeSkills, 'demo'), 'reviewer.md', 'notes.txt');
@@ -424,16 +437,47 @@ describe('buildMounts owner isolation', () => {
     });
 
     it('takes a shared skill only when the group has selected it; the group skill of that name wins', () => {
-      writeSkill(sharedSkillDir, 'shared.md');
+      const project = tempProject();
+      writeSkill(project.shared('tool'), 'shared.md');
       mountsFor('isomnt');
       expect(fs.readdirSync(linksDir)).toEqual([]);
 
-      mountsFor('isomnt', [sharedSkill]);
-      expect(target('shared.md')).toBe(`/app/skills/${sharedSkill}/agents/shared.md`);
+      mountsFor('isomnt', ['tool']);
+      expect(target('shared.md')).toBe('/app/skills/tool/agents/shared.md');
 
-      writeSkill(path.join(codeSkills, sharedSkill), 'own.md');
-      mountsFor('isomnt', [sharedSkill]);
+      writeSkill(project.own('tool'), 'own.md');
+      mountsFor('isomnt', ['tool']);
       expect(fs.readdirSync(linksDir)).toEqual(['own.md']);
+    });
+
+    it.each([[['alpha', 'beta']], [['beta', 'alpha']]])(
+      "a group's definition wins over a shared one of the same file name (%j selected), with a warning",
+      (selected) => {
+        const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+        const project = tempProject();
+        writeSkill(project.shared('alpha'), 'same.md');
+        writeSkill(project.shared('beta'), 'same.md');
+        writeSkill(project.own('alpha'), 'same.md'); // overrides the shared alpha
+        mountsFor('isomnt', selected);
+        expect(target('same.md')).toBe('/workspace/agent/skills/alpha/agents/same.md');
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('same file name'), expect.anything());
+      },
+    );
+
+    it('warns when an entry of its own keeps a definition from being linked', () => {
+      const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+      writeSkill(path.join(codeSkills, 'demo'), 'taken.md');
+      mountsFor('isomnt');
+      mountsFor('isomnt');
+      expect(warn).not.toHaveBeenCalled(); // its own link in place is no obstacle
+
+      fs.rmSync(path.join(linksDir, 'taken.md'));
+      fs.writeFileSync(path.join(linksDir, 'taken.md'), 'written by hand');
+      mountsFor('isomnt');
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('not linked'),
+        expect.objectContaining({ linkPath: path.join(linksDir, 'taken.md') }),
+      );
     });
 
     it('removes its old links and repoints moved ones, leaves everything else alone', () => {

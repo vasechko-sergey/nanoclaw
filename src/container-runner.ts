@@ -710,11 +710,19 @@ function syncSkillSymlinks(
 
   syncSymlinks(path.join(claudeDir, 'skills'), targets);
 
+  // Group skills last, so that their definition wins over a shared one of the
+  // same file name. The order of `targets` does not give that: an overriding
+  // group skill keeps the place of the shared skill it overrides.
+  const isGroupSkill = (skill: string) => groupDesired.includes(skill);
+  const ordered = [...targets].sort(([a], [b]) => Number(isGroupSkill(a)) - Number(isGroupSkill(b)));
   const agentTargets = new Map<string, string>();
-  for (const [skill, target] of targets) {
-    const skillDir = path.join(groupDesired.includes(skill) ? groupSkillsDir : sharedSkillsDir, skill);
+  for (const [skill, skillTarget] of ordered) {
+    const skillDir = path.join(isGroupSkill(skill) ? groupSkillsDir : sharedSkillsDir, skill);
     for (const file of listAgentDefinitions(path.join(skillDir, 'agents'))) {
-      agentTargets.set(file, `${target}/agents/${file}`);
+      const target = `${skillTarget}/agents/${file}`;
+      const dropped = agentTargets.get(file);
+      if (dropped) log.warn('Two skills bring a subagent of the same file name', { used: target, dropped });
+      agentTargets.set(file, target);
     }
   }
   // Unlike skills/, this directory may hold links the agent made itself.
@@ -768,14 +776,18 @@ function syncSymlinks(
   for (const [name, target] of targets) {
     const linkPath = path.join(dir, name);
     let exists = false;
+    let linked = false;
     try {
       fs.lstatSync(linkPath);
       exists = true;
+      linked = fs.readlinkSync(linkPath) === target;
     } catch {
-      /* missing */
+      /* missing, or not a link */
     }
     if (!exists) {
       fs.symlinkSync(target, linkPath);
+    } else if (!linked) {
+      log.warn('Skill file not linked: an entry of that name is in the way', { linkPath, target });
     }
   }
 }
