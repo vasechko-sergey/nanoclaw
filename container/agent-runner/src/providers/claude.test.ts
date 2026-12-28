@@ -402,6 +402,21 @@ describe('tool execution tracker', () => {
       expect(t.isRunning()).toBe(false);
     });
 
+    it('end with a task_updated that says the subagent is over, and only then', () => {
+      for (const status of ['completed', 'failed', 'killed']) {
+        const t = createToolExecutionTracker();
+        t.onMessage(task('task_started'));
+        t.started('inner', 'sub-1');
+        for (const patch of [{ is_backgrounded: true }, { status: 'pending' }, { status: 'running' }]) {
+          t.onMessage({ ...task('task_updated'), patch });
+        }
+        t.onEvent(result);
+        expect(t.isRunning()).toBe(true);
+        t.onMessage({ ...task('task_updated'), patch: { status } });
+        expect(t.isRunning()).toBe(false);
+      }
+    });
+
     it('do not outlive the result when no notification is to come', () => {
       // A forked skill's tools name a subagent too, but older CLIs report no task for it.
       const t = createToolExecutionTracker();

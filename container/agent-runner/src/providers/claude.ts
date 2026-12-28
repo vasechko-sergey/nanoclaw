@@ -397,6 +397,9 @@ export function createCompactionTracker(): {
   };
 }
 
+/** SDKTaskUpdatedMessage's `patch.status`, without `pending` and `running`. */
+const FINAL_TASK_STATUSES = ['completed', 'failed', 'killed'];
+
 /**
  * Which tool calls the CLI is actually executing. A tool_use block in the
  * stream is only the model asking for a tool: on 2026-10-02 Payne's stream
@@ -409,9 +412,11 @@ export function createCompactionTracker(): {
  * inside its call.
  *
  * Unless the subagent runs in the background: then the parent's result comes
- * while its tools still run. Those stay until the task_notification of their
- * subagent at the latest — and only if its task_started was seen, so there is
- * a notification to wait for. A hook's agent_id is that task's id.
+ * while its tools still run. Those stay until their subagent's task is over at
+ * the latest — and only if its task_started was seen, so there is an end to
+ * wait for. Both task_updated and task_notification count as that end: CLI
+ * 2.1.138 may send only the first for a stopped background subagent and sends
+ * only the second for a foreground one. A hook's agent_id is that task's id.
  */
 export function createToolExecutionTracker(): {
   started: (toolUseId: string | undefined, agentId?: string) => void;
@@ -433,10 +438,12 @@ export function createToolExecutionTracker(): {
       if (id) running.delete(id);
     },
     onMessage: (message) => {
-      const { type, subtype, task_id: taskId } = message as { type?: string; subtype?: string; task_id?: string };
-      if (type !== 'system' || !taskId) return;
-      if (subtype === 'task_started') openTasks.add(taskId);
-      else if (subtype === 'task_notification') {
+      const m = message as { type?: string; subtype?: string; task_id?: string; patch?: { status?: string } };
+      const taskId = m.task_id;
+      if (m.type !== 'system' || !taskId) return;
+      const over = m.subtype === 'task_updated' && FINAL_TASK_STATUSES.includes(m.patch?.status ?? '');
+      if (m.subtype === 'task_started') openTasks.add(taskId);
+      else if (over || m.subtype === 'task_notification') {
         openTasks.delete(taskId);
         drop((agentId) => agentId === taskId);
       }

@@ -2693,6 +2693,33 @@ describe("a background subagent's tool after the parent's result", () => {
     expect(out).not.toContain('поздно');
   });
 
+  it('does not hold the query once the parent has stopped the subagent', async () => {
+    // As CLI 2.1.138 sends it: the stopped subagent's tool gets no end and the
+    // subagent no task_notification, only task_updated says that it is over.
+    const { aborted, out } = await run(async function* (tools) {
+      yield task('task_started');
+      tools.started('inner', 'sub-1');
+      yield {
+        type: 'assistant',
+        message: { content: [{ type: 'tool_use', id: 'stop', name: 'TaskStop', input: { task_id: 'sub-1' } }] },
+        parent_tool_use_id: null,
+      };
+      tools.started('stop');
+      tools.finished('stop');
+      yield { ...task('task_updated'), patch: { status: 'killed', end_time: 1 } };
+      yield {
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 'stop', content: 'Successfully stopped task: sub-1' }] },
+        parent_tool_use_id: null,
+      };
+      yield result('<message to="family">Остановил</message>');
+      await quiet();
+      yield result('<message to="family">поздно</message>');
+    });
+    expect(aborted).toBe(true);
+    expect(out).not.toContain('поздно');
+  });
+
   it('a subagent that runs no tool and says nothing still hits the idle limit', async () => {
     const { aborted, out } = await run(async function* () {
       yield task('task_started');
