@@ -653,17 +653,15 @@ export function buildMounts(
  *
  * Per-group skills take precedence over shared skills with the same name —
  * lets a group override an upstream skill without forking it.
+ *
+ * Subagent definitions a selected skill brings (`<skill>/agents/*.md`) are
+ * linked into .claude/agents/ the same way, where Claude Code looks for them.
  */
 function syncSkillSymlinks(
   claudeDir: string,
   containerConfig: import('./container-config.js').ContainerConfig,
   agentGroup: AgentGroup,
 ): void {
-  const skillsDir = path.join(claudeDir, 'skills');
-  if (!fs.existsSync(skillsDir)) {
-    fs.mkdirSync(skillsDir, { recursive: true });
-  }
-
   const projectRoot = process.cwd();
   const sharedSkillsDir = path.join(projectRoot, 'container', 'skills');
 
@@ -710,10 +708,47 @@ function syncSkillSymlinks(
   for (const skill of sharedDesired) targets.set(skill, `/app/skills/${skill}`);
   for (const skill of groupDesired) targets.set(skill, `/workspace/agent/skills/${skill}`);
 
+  syncSymlinks(path.join(claudeDir, 'skills'), targets);
+
+  const agentTargets = new Map<string, string>();
+  for (const [skill, target] of targets) {
+    const skillDir = path.join(groupDesired.includes(skill) ? groupSkillsDir : sharedSkillsDir, skill);
+    for (const file of listAgentDefinitions(path.join(skillDir, 'agents'))) {
+      agentTargets.set(file, `${target}/agents/${file}`);
+    }
+  }
+  // Unlike skills/, this directory may hold links the agent made itself.
+  syncSymlinks(path.join(claudeDir, 'agents'), agentTargets, (target) =>
+    /^\/(app|workspace\/agent)\/skills\//.test(target),
+  );
+}
+
+function listAgentDefinitions(dir: string): string[] {
+  try {
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.endsWith('.md'))
+      .map((e) => e.name);
+  } catch {
+    return []; // the skill brings none
+  }
+}
+
+/**
+ * Make the symlinks in `dir` match `targets` (name → container path). Regular
+ * files, and links `isOurs` does not claim, are left alone.
+ */
+function syncSymlinks(
+  dir: string,
+  targets: Map<string, string>,
+  isOurs: (currentTarget: string) => boolean = () => true,
+): void {
+  fs.mkdirSync(dir, { recursive: true });
+
   // Remove symlinks not in the desired set OR pointing to a stale target
   // (e.g. promoted from shared → group or vice versa).
-  for (const entry of fs.readdirSync(skillsDir)) {
-    const entryPath = path.join(skillsDir, entry);
+  for (const entry of fs.readdirSync(dir)) {
+    const entryPath = path.join(dir, entry);
     let isSymlink = false;
     let currentTarget: string | null = null;
     try {
@@ -722,16 +757,16 @@ function syncSkillSymlinks(
     } catch {
       continue;
     }
-    if (!isSymlink) continue;
+    if (!isSymlink || currentTarget === null || !isOurs(currentTarget)) continue;
     const wanted = targets.get(entry);
     if (!wanted || wanted !== currentTarget) {
       fs.unlinkSync(entryPath);
     }
   }
 
-  // Create symlinks for desired skills (container path targets).
-  for (const [skill, target] of targets) {
-    const linkPath = path.join(skillsDir, skill);
+  // Create the missing symlinks (container path targets).
+  for (const [name, target] of targets) {
+    const linkPath = path.join(dir, name);
     let exists = false;
     try {
       fs.lstatSync(linkPath);

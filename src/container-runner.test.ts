@@ -209,7 +209,7 @@ describe('openContainerLogStream', () => {
 const ISO_AG = 'ag-test-iso';
 const ISO_FOLDER = 'test-iso-mounts'; // throwaway — never a real agent folder
 
-function mountsFor(ownerKey: string | null) {
+function mountsFor(ownerKey: string | null, skills: string[] = []) {
   const agentGroup = { id: ISO_AG, name: 'Iso', folder: ISO_FOLDER, agent_provider: null, created_at: 'now' };
   const session = {
     id: 'sess-iso',
@@ -223,7 +223,7 @@ function mountsFor(ownerKey: string | null) {
     last_active: null,
     created_at: 'now',
   };
-  const cfg = { provider: 'claude', skills: [] as string[], additionalMounts: [] } as any;
+  const cfg = { provider: 'claude', skills, additionalMounts: [] } as any;
   return buildMounts(agentGroup as any, session as any, cfg, {});
 }
 
@@ -387,6 +387,71 @@ describe('buildMounts owner isolation', () => {
     mountsFor('isomnt');
     const link = path.join(DATA_DIR, 'user-memory', 'isomnt', ISO_FOLDER, '.claude', 'skills', 'demo');
     expect(fs.readlinkSync(link)).toBe('/workspace/agent/skills/demo');
+  });
+
+  describe('subagent definitions of skills', () => {
+    const linksDir = path.join(DATA_DIR, 'user-memory', 'isomnt', ISO_FOLDER, '.claude', 'agents');
+    const codeSkills = path.join(process.cwd(), 'agents', ISO_FOLDER, 'skills');
+    const groupSkills = path.join(GROUPS_DIR, ISO_FOLDER, 'skills');
+    const sharedSkill = 'test-iso-shared-skill';
+    const sharedSkillDir = path.join(process.cwd(), 'container', 'skills', sharedSkill);
+
+    function writeSkill(dir: string, ...agentFiles: string[]) {
+      fs.mkdirSync(path.join(dir, 'agents'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), '# skill');
+      for (const f of agentFiles) fs.writeFileSync(path.join(dir, 'agents', f), '---\nname: x\n---\n');
+    }
+    const target = (name: string) => fs.readlinkSync(path.join(linksDir, name));
+
+    afterEach(() => fs.rmSync(sharedSkillDir, { recursive: true, force: true }));
+
+    it('links <skill>/agents/*.md by container path, and nothing but .md files', () => {
+      writeSkill(path.join(codeSkills, 'demo'), 'reviewer.md', 'notes.txt');
+      fs.mkdirSync(path.join(codeSkills, 'demo', 'agents', 'dir.md'));
+      mountsFor('isomnt');
+      expect(fs.readdirSync(linksDir)).toEqual(['reviewer.md']);
+      expect(target('reviewer.md')).toBe('/workspace/agent/skills/demo/agents/reviewer.md');
+    });
+
+    it('reads groups/<folder>/skills only when agents/<folder>/skills is absent', () => {
+      writeSkill(path.join(groupSkills, 'demo'), 'from-groups.md');
+      mountsFor('isomnt');
+      expect(fs.readdirSync(linksDir)).toEqual(['from-groups.md']);
+
+      writeSkill(path.join(codeSkills, 'demo'), 'from-agents.md');
+      mountsFor('isomnt');
+      expect(fs.readdirSync(linksDir)).toEqual(['from-agents.md']);
+    });
+
+    it('takes a shared skill only when the group has selected it; the group skill of that name wins', () => {
+      writeSkill(sharedSkillDir, 'shared.md');
+      mountsFor('isomnt');
+      expect(fs.readdirSync(linksDir)).toEqual([]);
+
+      mountsFor('isomnt', [sharedSkill]);
+      expect(target('shared.md')).toBe(`/app/skills/${sharedSkill}/agents/shared.md`);
+
+      writeSkill(path.join(codeSkills, sharedSkill), 'own.md');
+      mountsFor('isomnt', [sharedSkill]);
+      expect(fs.readdirSync(linksDir)).toEqual(['own.md']);
+    });
+
+    it('removes its old links and repoints moved ones, leaves everything else alone', () => {
+      writeSkill(path.join(codeSkills, 'demo'), 'gone.md', 'moved.md', 'taken.md');
+      fs.mkdirSync(linksDir, { recursive: true });
+      fs.writeFileSync(path.join(linksDir, 'taken.md'), 'written by hand');
+      fs.symlinkSync('/workspace/agent/my-agents/foreign.md', path.join(linksDir, 'foreign.md'));
+      mountsFor('isomnt');
+      expect(fs.readdirSync(linksDir).sort()).toEqual(['foreign.md', 'gone.md', 'moved.md', 'taken.md']);
+
+      fs.rmSync(path.join(codeSkills, 'demo'), { recursive: true });
+      writeSkill(path.join(codeSkills, 'other'), 'moved.md');
+      mountsFor('isomnt');
+      expect(fs.readdirSync(linksDir).sort()).toEqual(['foreign.md', 'moved.md', 'taken.md']);
+      expect(target('moved.md')).toBe('/workspace/agent/skills/other/agents/moved.md');
+      expect(target('foreign.md')).toBe('/workspace/agent/my-agents/foreign.md');
+      expect(fs.readFileSync(path.join(linksDir, 'taken.md'), 'utf8')).toBe('written by hand');
+    });
   });
 });
 
