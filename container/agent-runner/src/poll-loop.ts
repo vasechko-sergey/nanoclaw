@@ -1072,6 +1072,8 @@ export async function processQuery(
   // lets the host redo the work if this container dies.
   let heldRows = 0;
   let subagentsSeen = 0;
+  let idleSeen = false;
+  let settled = 'completed, the last turn had ended'; // how held rows end without an `idle`
   const subagentsWorking = () => (query.subagents?.().working ?? 0) > 0;
   // The last turn has ended and nothing is known to follow it.
   const turnsOver = () => resultReceived && !(heldRows > 0 && subagentsWorking());
@@ -1090,8 +1092,10 @@ export async function processQuery(
     // retried rather than answered with an error.
     if (delivered === 0 && tries < STALL_SILENT_RETRIES) {
       log(`Stream stalled with the request unanswered (retry ${tries + 1} of ${STALL_SILENT_RETRIES}) — leaving the batch for a fresh container`);
+      settled = 'left for a fresh container';
       return;
     }
+    settled = 'completed, retries used up or output already delivered';
     markCompleted(batchIds);
     // Only surface the "[stream stalled]" error if the user got NOTHING
     // this turn. If real content already went out (streamed <message>
@@ -1270,6 +1274,7 @@ export async function processQuery(
           resetUserFacingDispatch();
         }
       } else if (event.type === 'idle') {
+        idleSeen = true;
         if (heldRows > 0) {
           heldRows = 0;
           // Unless a correction was pushed after the result: then its turn is
@@ -1645,6 +1650,13 @@ export async function processQuery(
         if (drainTimer) clearTimeout(drainTimer);
       }
     }
+  }
+
+  // The signal is an opt-in of the CLI's. If a later version drops it, messages
+  // with subagents complete only at the idle limit, and this line says why.
+  if (heldRows > 0 && !idleSeen) {
+    if (transientError || deliveryFailure) settled = 'left for a fresh container';
+    log(`Query ended without an idle signal from the CLI — ${heldRows} message(s) held for subagents: ${settled}`);
   }
 
   return { continuation: queryContinuation, transientError, deliveryFailure, streamStalled };

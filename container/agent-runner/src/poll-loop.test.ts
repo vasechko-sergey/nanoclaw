@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -3067,6 +3067,48 @@ describe('a message stays open while subagents still work for it', () => {
     expect(atReview).toBe('processing');
     expect(result.streamStalled).toBeFalsy(); // the caller completes the batch
     expect(outText()).not.toContain('stream stalled');
+  });
+
+  describe('a query that ends without the idle signal says so in the log', () => {
+    const launch = [...turn, started('a1'), requesting, says('Смотрю'), ...ended('a1'), ...turn];
+    const review = [...launch, says('Разбор готов', own)];
+    const answer = [...turn, says('Ответ')];
+
+    async function logged(...messages: unknown[]): Promise<string[]> {
+      const spy = spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        await run(async function* () {
+          yield* messages;
+        });
+        return spy.mock.calls.map(([line]) => String(line)).filter((line) => line.includes('idle signal'));
+      } finally {
+        spy.mockRestore();
+      }
+    }
+    const line = (settled: string) => [
+      `[poll-loop] Query ended without an idle signal from the CLI — 1 message(s) held for subagents: ${settled}`,
+    ];
+
+    it('the last turn answered', async () => {
+      expect(await logged(...review)).toEqual(line('completed, the last turn had ended'));
+    });
+
+    it('the turn with the report never ended', async () => {
+      expect(await logged(...launch)).toEqual(line('left for a fresh container'));
+      getInboundDb().prepare("UPDATE messages_in SET tries = 2 WHERE id = 'm1'").run();
+      expect(await logged(...launch)).toEqual(line('completed, retries used up or output already delivered'));
+    });
+
+    it('an overloaded API in the turn with the report', async () => {
+      const overloaded = { type: 'result', subtype: 'success', is_error: true, result: 'API Error: 529 overloaded', ...own };
+      expect(await logged(...launch, overloaded)).toEqual(line('left for a fresh container'));
+    });
+
+    it('not when the signal came, nor without subagents', async () => {
+      expect(await logged(...review, idle)).toEqual([]);
+      expect(await logged(...review, idle, ...turn, started('a2'), requesting)).toEqual([]);
+      expect(await logged(...answer)).toEqual([]);
+    });
   });
 
   describe('and nothing changes for an agent without subagents', () => {
