@@ -826,7 +826,8 @@ interface QueryResult {
    * the batch's fate is already set here. Nothing delivered and silent retries
    * left → still claimed, so the host hands it to a fresh container that
    * resumes the session. Output already delivered, or retries used up →
-   * completed (a retry would deliver that output twice).
+   * completed (a retry would deliver that output twice). Also set when the
+   * stream closed before a subagent's report was answered.
    */
   streamStalled?: boolean;
 }
@@ -1064,6 +1065,49 @@ export async function processQuery(
   // decision below reflects only what THIS turn delivered to the user.
   resetUserFacingDispatch();
 
+  // The first `heldRows` rows of the batch are the ones a background subagent
+  // may still be working for: all that were in it when the last one started.
+  // They complete with the turn that knows every report. Until then their
+  // claim is all that lets the host redo the work if this container dies.
+  let heldRows = 0;
+  let openSubagents = 0;
+
+  // The query is over and the request is not answered.
+  const endUnanswered = () => {
+    const delivered = openSubagents > 0 ? 0 : getUserFacingDispatchCount();
+    const tries = maxTries(batchIds);
+    streamStalled = true;
+    // Nothing reached the user and retries are left: hand the batch back
+    // un-acked. The caller exits; the host resets it with backoff and wakes
+    // a fresh container that resumes the session, so the request is
+    // retried rather than answered with an error.
+    if (delivered === 0 && tries < STALL_SILENT_RETRIES) {
+      log(`Stream stalled with the request unanswered (retry ${tries + 1} of ${STALL_SILENT_RETRIES}) — leaving the batch for a fresh container`);
+      return;
+    }
+    markCompleted(batchIds);
+    // Only surface the "[stream stalled]" error if the user got NOTHING
+    // this turn. If real content already went out (streamed <message>
+    // blocks, send_message / send_photo) — e.g. a forecast photo
+    // followed by a stalled summary — the fallback is a misleading error
+    // stapled onto a good answer, and a retry would send it twice. Status
+    // pings don't count (see isUserFacing in messages-out.ts).
+    if (delivered === 0) {
+      writeMessageOut({
+        id: generateId(),
+        kind: 'chat',
+        platform_id: routing.platformId,
+        channel_type: routing.channelType,
+        thread_id: routing.threadId,
+        content: JSON.stringify({
+          text: '[stream stalled — response cut short. Please retry or rephrase.]',
+        }),
+      });
+    } else {
+      log(`Stream stalled but ${delivered} message(s) already delivered this turn — suppressing fallback`);
+    }
+  };
+
   try {
     while (true) {
       if (!pendingNext) pendingNext = iter.next();
@@ -1124,7 +1168,7 @@ export async function processQuery(
         //     the stream open with no further events. Break silently —
         //     the user already has the agent's full answer, the fallback
         //     message would just confuse them.
-        if (resultReceived) {
+        if (resultReceived && heldRows === 0) {
           log(`Stream idle ${idleMs}ms after result — ending turn cleanly`);
           watchdogFired = true;
           // A follow-up push after the turn's result may have streamed a block
@@ -1158,44 +1202,8 @@ export async function processQuery(
           flushOpenBlock(remainder, routing, dispatchedKeys);
           streamBuffer = '';
         }
-        // Nothing reached the user and retries are left: hand the batch back
-        // un-acked. The caller exits; the host resets it with backoff and wakes
-        // a fresh container that resumes the session, so the request is
-        // retried rather than answered with an error. The streamBuffer flush
-        // above runs first so a just-salvaged block counts as delivered.
-        const delivered = getUserFacingDispatchCount();
-        const tries = maxTries(batchIds);
-        streamStalled = true;
-        if (delivered === 0 && tries < STALL_SILENT_RETRIES) {
-          log(`Stream stalled with nothing delivered (retry ${tries + 1} of ${STALL_SILENT_RETRIES}) — leaving the batch for a fresh container`);
-          try {
-            query.abort();
-          } catch (err) {
-            log(`query.abort() threw: ${err instanceof Error ? err.message : String(err)}`);
-          }
-          break;
-        }
-        markCompleted(batchIds);
-        // Only surface the "[stream stalled]" error if the user got NOTHING
-        // this turn. If real content already went out (streamed <message>
-        // blocks, send_message / send_photo) — e.g. a forecast photo
-        // followed by a stalled summary — the fallback is a misleading error
-        // stapled onto a good answer, and a retry would send it twice. Status
-        // pings don't count (see isUserFacing in messages-out.ts).
-        if (delivered === 0) {
-          writeMessageOut({
-            id: generateId(),
-            kind: 'chat',
-            platform_id: routing.platformId,
-            channel_type: routing.channelType,
-            thread_id: routing.threadId,
-            content: JSON.stringify({
-              text: '[stream stalled — response cut short. Please retry or rephrase.]',
-            }),
-          });
-        } else {
-          log(`Stream stalled but ${delivered} message(s) already delivered this turn — suppressing fallback`);
-        }
+        // After the flush above, so a just-salvaged block counts as delivered.
+        endUnanswered();
         try {
           query.abort();
         } catch (err) {
@@ -1208,8 +1216,18 @@ export async function processQuery(
       // The pending iter.next() Promise has resolved — clear so the next
       // loop iteration requests the following event.
       pendingNext = null;
-      if (next.done) break;
+      if (next.done) {
+        if (heldRows > 0) endUnanswered();
+        break;
+      }
       const event = next.value;
+
+      const open = query.openSubagents?.() ?? 0;
+      if (open > openSubagents) heldRows = batchIds.length;
+      // The last report is in, the answer starts here: like after a follow-up,
+      // only what goes out from now on counts as delivered.
+      else if (open === 0 && openSubagents > 0) resetUserFacingDispatch();
+      openSubagents = open;
 
       handleEvent(event, routing);
       // Partial-message streaming makes this loop run per token chunk; the
@@ -1322,6 +1340,7 @@ export async function processQuery(
         // error_during_execution) with an unclosed <message> still buffered
         // completed the row with nothing delivered and no retry.
         resultReceived = true;
+        if (openSubagents === 0) heldRows = 0;
         // Each `result` ends a turn. Clear any orphan tool ids — the SDK
         // should always pair tool_use with tool_result before result, but
         // a misbehaving provider that drops the end event would otherwise
@@ -1342,7 +1361,7 @@ export async function processQuery(
           // reply is dropped (the scrooge field loss, sess-…-lnmvwi). Under the
           // gate, completion rides with the actual dispatch in the
           // `!proseBounced && !l3Bounced` block, guarded on real delivery.
-          if (!gateOn) markCompleted(batchIds);
+          if (!gateOn) markCompleted(batchIds.slice(heldRows));
           // Stream buffer may still hold tail scratchpad. Reset it — the
           // result.text below covers the full turn and is the canonical
           // scratchpad source.
@@ -1477,7 +1496,7 @@ export async function processQuery(
                 // no <message>) delivered nothing and re-queries via the no-wrap
                 // nudge — completing it here would strand the same silent loss.
                 // A clean return still completes via the outer markCompleted.
-                if (getUserFacingDispatchCount() > 0) markCompleted(batchIds);
+                if (getUserFacingDispatchCount() > 0) markCompleted(batchIds.slice(heldRows));
               }
             }
           } else {
@@ -1554,7 +1573,9 @@ export async function processQuery(
           }
           // Salvage delivered, or the turn legitimately produced nothing (an
           // a2a ack, a no-reply-needed message) — either way the turn is done.
-          markCompleted(batchIds);
+          // Not so while subagents are open: then an empty result can stand for
+          // a report alone, with the user's question still waiting.
+          if (openSubagents === 0 || getUserFacingDispatchCount() > 0) markCompleted(batchIds.slice(heldRows));
           if (turnRejects.length > 0) {
             // Dropped rather than nudged, deliberately: pushing a nudge would
             // re-arm the watchdog against a query that may already be dead,

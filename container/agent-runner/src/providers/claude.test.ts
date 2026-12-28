@@ -426,6 +426,42 @@ describe('tool execution tracker', () => {
     });
   });
 
+  describe('open subagents', () => {
+    const started = { type: 'system', subtype: 'task_started', task_id: 'a1', tool_use_id: 'toolu_a1', task_type: 'local_agent' };
+    const notified = { type: 'system', subtype: 'task_notification', task_id: 'a1', status: 'completed' };
+    const requesting = { type: 'system', subtype: 'status', status: 'requesting' };
+
+    it('one is open until a request of the parent has carried its report', () => {
+      const t = createToolExecutionTracker();
+      expect(t.openSubagents()).toBe(0);
+      t.onMessage(started);
+      t.onMessage(requesting);
+      expect(t.openSubagents()).toBe(1);
+      t.onMessage(notified);
+      t.onMessage({ type: 'system', subtype: 'status', status: 'compacting' });
+      expect(t.openSubagents()).toBe(1);
+      t.onMessage(requesting);
+      expect(t.openSubagents()).toBe(0);
+    });
+
+    it('a late second notice does not open it again, a new start does', () => {
+      const t = createToolExecutionTracker();
+      t.onMessage(started);
+      t.onMessage({ type: 'system', subtype: 'task_updated', task_id: 'a1', patch: { status: 'killed' } });
+      t.onMessage(requesting);
+      t.onMessage({ ...notified, status: 'stopped' });
+      expect(t.openSubagents()).toBe(0);
+      t.onMessage(started);
+      expect(t.openSubagents()).toBe(1);
+    });
+
+    it('commands do not count', () => {
+      const t = createToolExecutionTracker();
+      t.onMessage({ ...started, task_id: 'b1', task_type: 'local_bash' });
+      expect(t.openSubagents()).toBe(0);
+    });
+  });
+
   it("the turn's result clears whatever is left", () => {
     const t = createToolExecutionTracker();
     t.started('t1');

@@ -424,9 +424,14 @@ export function createToolExecutionTracker(): {
   onMessage: (message: unknown) => void;
   onEvent: (event: ProviderEvent) => void;
   isRunning: () => boolean;
+  openSubagents: () => number;
 } {
   const running = new Map<string, string | undefined>(); // tool_use_id → the subagent that called it
   const openTasks = new Set<string>();
+  // A report reaches the parent with the parent's next request. Until then an
+  // answer it is already writing, or the empty result the CLI sends for reports
+  // that come in together, does not know of it.
+  const subagents = new Map<string, 'working' | 'reported' | 'heard'>();
   const drop = (gone: (agentId: string | undefined) => boolean) => {
     for (const [id, agentId] of running) if (gone(agentId)) running.delete(id);
   };
@@ -438,14 +443,33 @@ export function createToolExecutionTracker(): {
       if (id) running.delete(id);
     },
     onMessage: (message) => {
-      const m = message as { type?: string; subtype?: string; task_id?: string; patch?: { status?: string } };
+      const m = message as {
+        type?: string;
+        subtype?: string;
+        status?: string;
+        task_id?: string;
+        task_type?: string;
+        tool_use_id?: string;
+        patch?: { status?: string };
+      };
+      if (m.type !== 'system') return;
+      if (m.subtype === 'status' && m.status === 'requesting') {
+        for (const [id, state] of subagents) if (state === 'reported') subagents.set(id, 'heard');
+      }
       const taskId = m.task_id;
-      if (m.type !== 'system' || !taskId) return;
+      if (!taskId) return;
       const over = m.subtype === 'task_updated' && FINAL_TASK_STATUSES.includes(m.patch?.status ?? '');
-      if (m.subtype === 'task_started') openTasks.add(taskId);
-      else if (over || m.subtype === 'task_notification') {
+      if (m.subtype === 'task_started') {
+        openTasks.add(taskId);
+        if (m.task_type === 'local_agent') subagents.set(taskId, 'working');
+      } else if (over || m.subtype === 'task_notification') {
         openTasks.delete(taskId);
         drop((agentId) => agentId === taskId);
+        // A resumed session first reports what the restart cut off. Of those
+        // tasks this query saw no start; a command comes with its tool_use_id,
+        // a subagent without.
+        const cutOff = !subagents.has(taskId) && m.status === 'stopped' && !m.tool_use_id;
+        if (cutOff || subagents.get(taskId) === 'working') subagents.set(taskId, 'reported');
       }
     },
     onEvent: (event) => {
@@ -453,6 +477,7 @@ export function createToolExecutionTracker(): {
       else if (event.type === 'result') drop((agentId) => !agentId || !openTasks.has(agentId));
     },
     isRunning: () => running.size > 0,
+    openSubagents: () => [...subagents.values()].filter((state) => state !== 'heard').length,
   };
 }
 
@@ -703,6 +728,7 @@ export class ClaudeProvider implements AgentProvider {
       events: translateStream(sdkResult, { tools, compaction, isAborted: () => aborted }),
       isBusy: compaction.isBusy,
       toolsExecuting: tools.isRunning,
+      openSubagents: tools.openSubagents,
       abort: () => {
         aborted = true;
         stream.end();

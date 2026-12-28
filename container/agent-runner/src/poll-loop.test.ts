@@ -2731,3 +2731,324 @@ describe("a background subagent's tool after the parent's result", () => {
     expect(out).not.toContain('поздно');
   });
 });
+
+/**
+ * A background subagent works on after the parent's `result`. A row completed
+ * at that point is due nowhere: if the container dies, the host wakes nobody
+ * and the work is gone without a word. So the rows a subagent may be working
+ * for stay claimed until a turn that knows its report has ended.
+ *
+ * The message orders below are the ones the CLI sends (2.1.280 and 2.1.351).
+ */
+describe('a message stays open while subagents still work for it', () => {
+  const routing: RoutingContext = { platformId: 'tg-1', channelType: 'telegram', threadId: null, inReplyTo: null };
+
+  beforeEach(() => {
+    process.env.NANOCLAW_STREAM_IDLE_TIMEOUT_MS = '3000';
+    getInboundDb()
+      .prepare(
+        `INSERT INTO destinations (name, display_name, type, channel_type, platform_id, agent_group_id)
+         VALUES ('family', 'family', 'channel', 'telegram', 'tg-1', NULL)`,
+      )
+      .run();
+    insertMessage('m1', 'chat', { sender: 'Owner', text: 'разбери видео' });
+    markProcessing(['m1']);
+  });
+  afterEach(() => {
+    delete process.env.NANOCLAW_STREAM_IDLE_TIMEOUT_MS;
+  });
+
+  const started = (id: string, task_type = 'local_agent') => ({
+    type: 'system',
+    subtype: 'task_started',
+    task_id: id,
+    tool_use_id: `toolu_${id}`,
+    task_type,
+  });
+  const ended = (id: string) => [
+    { type: 'system', subtype: 'task_updated', task_id: id, patch: { status: 'completed', end_time: 1 } },
+    { type: 'system', subtype: 'task_notification', task_id: id, tool_use_id: `toolu_${id}`, status: 'completed' },
+  ];
+  const requesting = { type: 'system', subtype: 'status', status: 'requesting' };
+  const says = (text: string) => ({
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    result: `<message to="family">${text}</message>`,
+  });
+  // Reports that come in together: all but the last get a turn without a model call.
+  const emptyResult = { type: 'result', subtype: 'success', is_error: false, num_turns: 0, result: '' };
+
+  const ack = (id: string) =>
+    (
+      getOutboundDb().prepare('SELECT status FROM processing_ack WHERE message_id = ?').get(id) as
+        | { status: string }
+        | undefined
+    )?.status;
+  const outText = () =>
+    (getOutboundDb().prepare('SELECT content FROM messages_out ORDER BY seq').all() as { content: string }[])
+      .map((r) => r.content)
+      .join('\n');
+
+  /** `ask` puts a message of the owner's into the running query, the way the follow-up poll does. */
+  function run(script: (ask: (id: string) => Promise<void>) => AsyncGenerator<unknown>, gateOn = false) {
+    const tools = createToolExecutionTracker();
+    let aborted = false;
+    let pushed = () => {};
+    const ask = async (id: string) => {
+      const arrived = new Promise<void>((r) => (pushed = r));
+      insertMessage(id, 'chat', { sender: 'Owner', text: 'вопрос' });
+      await arrived;
+      await new Promise((r) => setTimeout(r, 0));
+    };
+    return processQuery(
+      {
+        push: () => pushed(),
+        end: () => {},
+        abort: () => {
+          aborted = true;
+        },
+        toolsExecuting: tools.isRunning,
+        openSubagents: tools.openSubagents,
+        events: translateStream(script(ask), {
+          tools,
+          compaction: createCompactionTracker(),
+          isAborted: () => aborted,
+        }),
+      },
+      routing,
+      ['m1'],
+      'mock',
+      gateOn,
+      new Set(),
+      gateOn ? 1 : 0,
+      [],
+    );
+  }
+
+  for (const gateOn of [false, true]) {
+    describe(gateOn ? 'with the factuality gate' : 'without the factuality gate', () => {
+      it('through the acknowledgement and the empty result, until the review is out', async () => {
+        const seen: (string | undefined)[] = [];
+        await run(async function* () {
+          yield started('a1');
+          yield started('a2');
+          yield requesting;
+          yield says('Смотрю');
+          seen.push(ack('m1'));
+          yield* ended('a1');
+          yield* ended('a2');
+          seen.push(ack('m1'));
+          yield emptyResult;
+          seen.push(ack('m1'));
+          yield requesting;
+          seen.push(ack('m1'));
+          yield says('Разбор готов');
+          seen.push(ack('m1'));
+        }, gateOn);
+        expect(seen).toEqual(['processing', 'processing', 'processing', 'processing', 'completed']);
+      });
+
+      it('while a question asked meanwhile is answered and completed on its own', async () => {
+        const seen: unknown[] = [];
+        await run(async function* (ask) {
+          yield started('a1');
+          yield requesting;
+          yield says('Смотрю');
+          await ask('m2');
+          yield requesting;
+          // The report comes in while the answer is being written: the answer
+          // does not know of it, its own turn follows.
+          yield* ended('a1');
+          yield says('Ответ на вопрос');
+          seen.push([ack('m1'), ack('m2')]);
+          yield requesting;
+          yield says('Разбор готов');
+          seen.push([ack('m1'), ack('m2')]);
+        }, gateOn);
+        expect(seen).toEqual([
+          ['processing', 'completed'],
+          ['completed', 'completed'],
+        ]);
+      });
+    });
+  }
+
+  it('a question that is still waiting is not completed by an empty result', async () => {
+    let atEmptyResult: string | undefined;
+    await run(async function* (ask) {
+      yield started('a1');
+      yield started('a2');
+      yield requesting;
+      yield says('Смотрю');
+      await ask('m2');
+      yield* ended('a1');
+      yield* ended('a2');
+      yield emptyResult;
+      atEmptyResult = ack('m2');
+      yield requesting;
+      yield says('Разбор и ответ');
+    });
+    expect(atEmptyResult).toBe('processing');
+    expect(ack('m2')).toBe('completed');
+  });
+
+  it('a report the parent took in between two tool calls gets no turn of its own', async () => {
+    await run(async function* (ask) {
+      yield started('a1');
+      yield requesting;
+      yield says('Смотрю');
+      await ask('m2');
+      yield requesting;
+      yield* ended('a1');
+      yield requesting; // the next model call of the same turn carries the report
+      yield says('Ответ и разбор');
+      expect([ack('m1'), ack('m2')]).toEqual(['completed', 'completed']);
+    });
+  });
+
+  it('a second message with a subagent of its own waits as well', async () => {
+    const seen: unknown[] = [];
+    await run(async function* (ask) {
+      yield started('a1');
+      yield requesting;
+      yield says('Смотрю');
+      await ask('m2');
+      yield requesting;
+      yield started('a2');
+      yield requesting;
+      yield says('И это смотрю');
+      seen.push([ack('m1'), ack('m2')]);
+      yield* ended('a1');
+      yield requesting;
+      yield says('Первый разбор');
+      seen.push([ack('m1'), ack('m2')]);
+      yield* ended('a2');
+      yield requesting;
+      yield says('Второй разбор');
+      seen.push([ack('m1'), ack('m2')]);
+    });
+    expect(seen).toEqual([
+      ['processing', 'processing'],
+      ['processing', 'processing'],
+      ['completed', 'completed'],
+    ]);
+  });
+
+  it('after a restart: the notice about the subagents that were cut off completes nothing', async () => {
+    const seen: (string | undefined)[] = [];
+    await run(async function* () {
+      yield { type: 'system', subtype: 'task_notification', task_id: 'a1', status: 'stopped' };
+      yield { type: 'system', subtype: 'task_notification', task_id: 'a2', status: 'stopped' };
+      yield emptyResult;
+      seen.push(ack('m1'));
+      yield requesting;
+      yield started('a3');
+      yield requesting;
+      yield says('Смотрю ещё раз');
+      seen.push(ack('m1'));
+      yield* ended('a3');
+      yield requesting;
+      yield says('Разбор готов');
+      seen.push(ack('m1'));
+    });
+    expect(seen).toEqual(['processing', 'processing', 'completed']);
+  });
+
+  describe('when the query ends before the review', () => {
+    const quiet = () => new Promise((r) => setTimeout(r, 600));
+    const endings: Record<string, () => AsyncGenerator<unknown>> = {
+      'the idle limit, a subagent never reports': async function* () {
+        yield started('a1');
+        yield requesting;
+        yield says('Смотрю');
+        await quiet();
+      },
+      'the idle limit, the turn with the report stalls': async function* () {
+        yield started('a1');
+        yield requesting;
+        yield says('Смотрю');
+        yield* ended('a1');
+        yield requesting;
+        await quiet();
+      },
+      'the stream closes': async function* () {
+        yield started('a1');
+        yield requesting;
+        yield says('Смотрю');
+      },
+    };
+
+    for (const [name, script] of Object.entries(endings)) {
+      it(`${name}: goes back to the host twice, then the user is told`, async () => {
+        process.env.NANOCLAW_STREAM_IDLE_TIMEOUT_MS = '150';
+        const first = await run(script);
+        expect(first.streamStalled).toBe(true); // the caller exits without completing
+        expect(ack('m1')).toBe('processing');
+        expect(outText()).not.toContain('stream stalled');
+
+        getInboundDb().prepare("UPDATE messages_in SET tries = 2 WHERE id = 'm1'").run();
+        await run(script);
+        expect(ack('m1')).toBe('completed');
+        expect(outText()).toContain('stream stalled');
+      });
+    }
+  });
+
+  it('a review that went out before the stream stalled is not asked for again', async () => {
+    process.env.NANOCLAW_STREAM_IDLE_TIMEOUT_MS = '150';
+    await run(async function* () {
+      yield started('a1');
+      yield requesting;
+      yield says('Смотрю');
+      yield* ended('a1');
+      yield requesting;
+      yield {
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: '<message to="family">Разбор готов</message>' }] },
+        parent_tool_use_id: null,
+      };
+      await new Promise((r) => setTimeout(r, 600));
+    });
+    expect(outText()).toContain('Разбор готов');
+    expect(outText()).not.toContain('stream stalled');
+    expect(ack('m1')).toBe('completed');
+  });
+
+  it('an overloaded API in the turn with the report leaves the message to the host', async () => {
+    const result = await run(async function* () {
+      yield started('a1');
+      yield requesting;
+      yield says('Смотрю');
+      yield* ended('a1');
+      yield requesting;
+      yield { type: 'result', subtype: 'success', is_error: true, result: 'API Error: 529 overloaded' };
+    });
+    expect(result.transientError).toBe(true);
+    expect(ack('m1')).toBe('processing');
+  });
+
+  describe('and nothing changes for an agent without subagents', () => {
+    it('a command left running in the background holds nothing', async () => {
+      let atResult: string | undefined;
+      const result = await run(async function* () {
+        yield started('b1', 'local_bash');
+        yield requesting;
+        yield says('Запустил');
+        atResult = ack('m1');
+      });
+      expect(atResult).toBe('completed');
+      expect(result.streamStalled).toBeFalsy();
+    });
+
+    it('nor does the notice about a command that a restart cut off', async () => {
+      let atResult: string | undefined;
+      await run(async function* () {
+        yield { type: 'system', subtype: 'task_notification', task_id: 'b1', tool_use_id: 'toolu_b1', status: 'stopped' };
+        yield emptyResult;
+        atResult = ack('m1');
+      });
+      expect(atResult).toBe('completed');
+    });
+  });
+});

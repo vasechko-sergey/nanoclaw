@@ -95,6 +95,14 @@ export interface AgentQuery {
    * without it keeps the older rule (started and not yet ended = running).
    */
   toolsExecuting?(): boolean;
+
+  /**
+   * How many subagents still owe the agent something: they are at work, or
+   * their report has not been part of a model request yet. A `result` that
+   * arrives meanwhile does not end the work on the message that started them.
+   * Optional: a provider without background subagents omits it.
+   */
+  openSubagents?(): number;
 }
 
 export type ProviderEvent =
