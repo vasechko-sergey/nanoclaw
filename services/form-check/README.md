@@ -35,7 +35,7 @@ Behaviour:
 - Queue files are taken oldest first. The queue file is removed once the clip is done or has failed for good.
 - A queued clip gets 2 attempts. This includes attempts where the process died. Queueing a `done` or `failed` clip again starts over.
 - Stopping the service (SIGTERM) in the middle of a clip puts the job back in the queue and does not count the attempt.
-- When the queue is empty, at most once a day, `clip.mp4` and `frames/` are deleted for clips that finished more than 30 days ago. `points.json.gz` and `status.json` stay.
+- When the queue is empty, at most once a day, and every ten minutes while there is no room, `clip.mp4` and `frames/` are deleted for clips that finished more than 30 days ago. `points.json.gz` and `status.json` stay.
 
 ## Yielding the CPU
 

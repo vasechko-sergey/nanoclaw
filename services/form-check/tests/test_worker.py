@@ -587,3 +587,83 @@ def test_work_left_by_a_service_that_died_is_removed_at_its_start(tmp_path):
     (tmp_path / ".work" / "frames").mkdir(parents=True)
     worker.clear_work(tmp_path)
     assert not (tmp_path / ".work").exists()
+
+
+# ---- the clean-up ----
+
+def old_clip(root, *parts):
+    """A counted clip that finished long ago."""
+    d = root.joinpath(*parts)
+    d.mkdir(parents=True)
+    (d / "clip.mp4").write_bytes(b"video")
+    (d / "status.json").write_text('{"state": "done", "finished": 1}')
+    return d
+
+
+def test_a_number_too_large_to_count_with_does_not_end_the_cleanup(clip):
+    d, _, root = clip
+    (d / "status.json").write_text('{"finished": 1%s}' % ("0" * 400))
+    worker.tidy(root)
+    assert (d / "clip.mp4").exists()
+
+
+def test_a_folder_that_raises_while_cleaned_leaves_the_others_to_be_cleaned(clip, monkeypatch, capsys):
+    _, _, root = clip
+    bad = old_clip(root, "owner", "payne", "form", "a", "1")
+    good = old_clip(root, "owner", "payne", "form", "b", "1")
+    nested = old_clip(root, "team", "lena", "payne", "form", "a", "1")
+    real = worker.discard
+
+    def deep(name, folder):
+        if os.fstat(folder).st_ino == bad.stat().st_ino:
+            raise RecursionError("folders nested too deep")
+        real(name, folder)
+
+    monkeypatch.setattr(worker, "discard", deep)
+    worker.cleanup(root)
+    assert (bad / "clip.mp4").exists()
+    assert not (good / "clip.mp4").exists() and not (nested / "clip.mp4").exists()
+    assert "nested too deep" in capsys.readouterr().err
+
+
+def test_nothing_the_search_raises_ends_the_service(clip, monkeypatch, capsys):
+    monkeypatch.setattr(worker, "cleanup", lambda root: (_ for _ in ()).throw(RecursionError("too deep")))
+    worker.tidy(clip[2])
+    assert "too deep" in capsys.readouterr().err
+
+
+def test_cleanup_does_not_walk_through_the_memory_of_agents(clip, monkeypatch):
+    _, _, root = clip
+    (root / "owner" / "greg" / "memories" / "deep").mkdir(parents=True)
+    (root / "owner" / "payne" / "memories" / "deep").mkdir(parents=True)
+    seen, real = [], os.scandir
+    monkeypatch.setattr(os, "scandir", lambda path=".": seen.append(str(path)) or real(path))
+    worker.cleanup(root)
+    assert seen and not [p for p in seen if "memories" in p]
+
+
+def test_old_videos_go_when_there_is_no_room_but_not_each_minute(clip):
+    d, job, root = clip
+    old = old_clip(root, "owner", "payne", "form", "a", "1")
+    memory, now, gone_before_the_wait = {}, [1000.0], []
+
+    def look():
+        worker.turn(job.parent, root, lambda im: PERSON, memory, clock=lambda: now[0], free=lambda fd: 0,
+                    sleep=lambda s: gone_before_the_wait.append(not (old / "clip.mp4").exists()))
+
+    look()
+    assert gone_before_the_wait == [True] and job.exists()
+    (old / "clip.mp4").write_bytes(b"video")
+    now[0] += 599
+    look()
+    assert (old / "clip.mp4").exists()
+    now[0] += 1
+    look()
+    assert not (old / "clip.mp4").exists()
+
+
+def test_a_queue_file_that_is_gone_is_left_out(clip, tmp_path):
+    d, job, root = clip
+    (job.parent / "gone.json").symlink_to(tmp_path / "nothing")  # listed, and not there at the look at its time
+    assert worker.turn(job.parent, root, lambda im: PERSON, {}, sleep=lambda s: None)
+    assert status(d)["state"] == "done"

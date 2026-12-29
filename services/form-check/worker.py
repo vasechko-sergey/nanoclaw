@@ -32,6 +32,7 @@ YIELD_SLEEP = 2
 MAX_FRAMES = 1600  # five minutes at 5 frames a second, and some
 MIN_FREE = 3 * 1024**3  # bytes free on the disk of the clips before one is started
 MAX_JSON = 64 * 1024
+TIDY_WHEN_SHORT = 600  # seconds between two clean-ups while there is no room
 PAUSE = 60  # seconds to stand still after a job that had to stay in the queue
 ASIDE = 600  # seconds a job that nothing could be written for leaves the others alone
 MIN_READING, MAX_READING = 0.5, 5  # seconds a load reading may span
@@ -240,13 +241,16 @@ def turn(queue, root, infer, memory, sleep=time.sleep, clock=time.monotonic, **j
     when, and whether the lack of room has been said. A queue file is never
     touched for that: the host reads its time.
     """
-    jobs = sorted(
-        (p for p in queue.glob("*.json") if clock() >= memory.get(p.name, 0)),
-        key=lambda p: (p.stat().st_mtime, p.name),
-    )
+    jobs = []
+    for p in queue.glob("*.json"):
+        if clock() >= memory.get(p.name, 0):
+            try:
+                jobs.append((p.stat().st_mtime, p.name, p))
+            except FileNotFoundError:  # gone since it was listed
+                pass
     if not jobs:
         return False
-    job = jobs[0]
+    job = min(jobs)[2]
     try:
         left = run_job(job, root, infer, **job_args)
     except Exception as e:  # nothing that lies in a folder may end the service: systemd would start it again and again
@@ -255,6 +259,9 @@ def turn(queue, root, infer, memory, sleep=time.sleep, clock=time.monotonic, **j
     if left == "no room" and not memory.get("short"):
         print(f"no room: less than {MIN_FREE >> 30} GB free, the queue waits", flush=True)
     memory["short"] = left == "no room"
+    if left == "no room" and clock() >= memory.get("tidy", 0):  # old videos are what could make room
+        tidy(root)
+        memory["tidy"] = clock() + TIDY_WHEN_SHORT
     if left == "stuck":
         memory[job.name] = clock() + ASIDE
     if left:
@@ -264,7 +271,9 @@ def turn(queue, root, infer, memory, sleep=time.sleep, clock=time.monotonic, **j
 
 def cleanup(root, now=time.time):
     """Video and frames live 30 days; joints, charts and history stay."""
-    for status in Path(root).glob("**/payne/form/*/*/status.json"):
+    # A person's folder, or one level below it. Not "**": that would walk through every agent's memory.
+    found = [p for above in ("*", "*/*") for p in Path(root).glob(f"{above}/payne/form/*/*/status.json")]
+    for status in found:
         try:
             folder = open_clip(root, os.path.abspath(status.parent))
         except ValueError:
@@ -274,10 +283,18 @@ def cleanup(root, now=time.time):
             if type(finished) in (int, float) and now() - finished > KEEP_DAYS * 86400:
                 discard("clip.mp4", folder)
                 discard("frames", folder)
-        except OSError as e:
-            print(f"not cleaned {status.parent}: {e}", file=sys.stderr, flush=True)
+        except Exception as e:  # whatever lies there: the next folder is cleaned, the service goes on
+            print(f"not cleaned {status.parent}: {e!r}", file=sys.stderr, flush=True)
         finally:
             os.close(folder)
+
+
+def tidy(root):
+    """`cleanup` that never ends the service: it runs again after each start and would meet the same folder."""
+    try:
+        cleanup(root)
+    except Exception as e:
+        print(f"cleanup: {e!r}", file=sys.stderr, flush=True)
 
 
 def load_model(path, threads):
@@ -377,10 +394,7 @@ def serve():
         if turn(queue, root, infer, memory):
             continue
         if time.time() - cleaned > 86400:
-            try:
-                cleanup(root)
-            except OSError as e:
-                print(f"cleanup: {e}", file=sys.stderr, flush=True)
+            tidy(root)
             cleaned = time.time()
         time.sleep(5)
 
