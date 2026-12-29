@@ -152,6 +152,17 @@ describe('GET /ios/health', () => {
   });
 });
 
+describe('a request line that is no address', () => {
+  it.each(['//', '//:0/ios/health', 'http://'])('%s is answered with 400', async (path) => {
+    const { port } = new URL(h.url);
+    // fetch would tidy the path up, so the request goes out as it is written here.
+    const status = await new Promise<number | undefined>((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port, path }, (res) => (res.resume(), resolve(res.statusCode))).on('error', reject);
+    });
+    expect(status).toBe(400);
+  });
+});
+
 describe('Bearer auth gate', () => {
   it('returns 401 when token is missing on protected routes', async () => {
     const r = await fetchJson(`${h.url}/ios/health/requests`, { method: 'GET' });
