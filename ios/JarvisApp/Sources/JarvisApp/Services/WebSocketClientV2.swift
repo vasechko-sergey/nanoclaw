@@ -663,6 +663,17 @@ final class WebSocketClientV2 {
             return [m]
         }
 
+        // Workout clips for Payne: the row holds the state of the batch.
+        if let json = row.formBatchJSON, let batch = ConversationStoreV2.formBatch(json) {
+            let thumbs = batch.clips.prefix(FormBatchRow.mostTiles).map { clip in
+                clip.thumb.flatMap { ChatImageStore.shared.thumbnail(sha: $0) }
+            }
+            var m = ChatMessage(id: row.id, role: role, content: .formBatch(batch, thumbs: thumbs), timestamp: timestamp)
+            m.deliveryStatus = mapDelivery(row.status)
+            m.agentId = row.agentId
+            return [m]
+        }
+
         if let attJSON = row.attachmentsJSON,
            let data = attJSON.data(using: .utf8),
            let atts = try? JSONDecoder().decode([StoredAttachment].self, from: data),

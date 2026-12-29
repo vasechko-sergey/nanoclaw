@@ -207,11 +207,12 @@ struct MessageListView: UIViewRepresentable {
             // keeps its stale thumb (same problem the resume path handles). Diff
             // feedback against the previous map BEFORE replacing it, then
             // reconfigure the changed ids so `MessageRow` re-renders in place.
+            // A batch of clips changes its line and bar the same way.
             let newById = Dictionary(parent.messages.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-            var feedbackChangedIds: [ChatListItem] = []
+            var changedInPlace: [ChatListItem] = []
             for (id, newMsg) in newById {
-                if let old = messagesById[id], old.feedback != newMsg.feedback {
-                    feedbackChangedIds.append(.message(id))
+                if let old = messagesById[id], old.feedback != newMsg.feedback || old.formBatch != newMsg.formBatch {
+                    changedInPlace.append(.message(id))
                 }
             }
             self.messagesById = newById
@@ -240,10 +241,10 @@ struct MessageListView: UIViewRepresentable {
 
             // Reconfigure rows whose content changed in place but kept their
             // diffable id (so `apply`'s identity diff skips them): the resume flag
-            // (workout start/finish/abort) and F21 feedback toggles. `apply` alone
+            // (workout start/finish/abort), F21 feedback toggles, batches of clips. `apply` alone
             // would leave those visible cells stale.
             let itemSet = Set(items)
-            var reconfigure = Set(feedbackChangedIds)
+            var reconfigure = Set(changedInPlace)
             if resumeChanged {
                 for id in [oldResumeId, parent.resumeMessageId].compactMap({ $0 }) {
                     reconfigure.insert(.message(id))

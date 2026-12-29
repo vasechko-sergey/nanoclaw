@@ -104,6 +104,7 @@ struct ChatMessage: Identifiable {
         case action(ActionInfo)
         case workoutPlan(WorkoutPlanCardInfo)
         case status(StatusInfo)
+        case formBatch(FormBatch, thumbs: [UIImage?])   // workout clips on their way to Payne
     }
 
     // Convenience accessors
@@ -115,8 +116,14 @@ struct ChatMessage: Identifiable {
         case .status(let s): return s.text
         case .audio(let f): return f.name
         case .workoutPlan(let w): return "🏋️ \(w.dayName) · \(w.intensityLabel) · \(w.exerciseCount) упр."
+        case .formBatch(let b, _): return b.text
         default: return ""
         }
+    }
+
+    var formBatch: FormBatch? {
+        if case .formBatch(let batch, _) = content { return batch }
+        return nil
     }
 
     /// The audio FileInfo if this message carries a server voice note — either

@@ -68,6 +68,8 @@ struct MessageRow: View {
                                isResuming: resumeMessageId == message.id, agentId: message.agentId ?? "payne")
             case .status(let info):
                 StatusRow(info: info)
+            case .formBatch(let batch, let thumbs):
+                FormBatchRow(batch: batch, thumbs: thumbs, isLast: isLast) { onRetry?(message.id) }
             }
         }
         .id(message.id)
@@ -268,6 +270,8 @@ struct MessageRow: View {
             return "Payne: тренировка \(info.dayName), \(info.intensityLabel), \(info.exerciseCount) упражнений. \(time)"
         case .status(let info):
             return "Система: \(info.text). \(time)"
+        case .formBatch(let batch, _):
+            return "\(role): \(batch.clips.count) видео. \(batch.line.text). \(time)"
         }
     }
 }
