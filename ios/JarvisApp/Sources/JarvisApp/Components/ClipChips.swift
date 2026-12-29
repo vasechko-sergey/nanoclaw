@@ -1,0 +1,64 @@
+import SwiftUI
+
+/// The chosen clips above the text field.
+struct ClipChips: View {
+    let composer: ClipComposer
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !composer.clips.isEmpty || composer.loading > 0 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Theme.scaled(8)) {
+                        ForEach(composer.clips) { chip($0) }
+                        if composer.loading > 0 {
+                            HStack(spacing: Theme.scaled(8)) {
+                                ProgressView()
+                                Text("Беру из Фото, осталось \(composer.loading)")
+                                    .font(.system(size: Theme.scaled(12)))
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, Theme.scaled(12))
+                    .padding(.vertical, Theme.scaled(6))
+                }
+            }
+            if let notice = composer.notice {
+                Text(notice)
+                    .font(.system(size: Theme.scaled(12)))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(.horizontal, Theme.scaled(12))
+                    .padding(.bottom, Theme.scaled(6))
+            }
+        }
+    }
+
+    private func chip(_ clip: ClipDraft) -> some View {
+        ZStack(alignment: .topTrailing) {
+            Theme.surface
+                .overlay {
+                    if let image = clip.thumb.flatMap(UIImage.init(data:)) { Image(uiImage: image).resizable().scaledToFill() }
+                }
+                .overlay(alignment: .bottomLeading) {
+                    Text(Duration.seconds(clip.duration).formatted(.time(pattern: .minuteSecond)))
+                        .font(.system(size: Theme.scaled(10)).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .shadow(radius: 2)
+                        .padding(4)
+                }
+                .frame(width: Theme.scaled(56), height: Theme.scaled(56))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.chipRadius))
+            Button {
+                composer.remove(clip)
+                Theme.hapticSend()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: Theme.scaled(18)))
+                    .foregroundStyle(.white, .black.opacity(0.5))
+            }
+            .offset(x: Theme.scaled(6), y: -Theme.scaled(6))
+            .accessibilityLabel("Удалить видео")
+        }
+    }
+}

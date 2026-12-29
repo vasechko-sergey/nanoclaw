@@ -183,6 +183,7 @@
 		BBB120F4935F0F45BA0CB826 /* DeliveryChecks.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5420CA4F9BA4C813FF9E90B /* DeliveryChecks.swift */; };
 		BBB32630158D6F7892A43DC2 /* NotificationTapRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72155C5B3271D4C49D455986 /* NotificationTapRouter.swift */; };
 		BCBD06C80CD5BBDA022438E1 /* ChatImageMappingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 146E88348A92657125F1592E /* ChatImageMappingTests.swift */; };
+		BECDD5A25334DA1B249EAD35 /* ClipChips.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2278C80666ECBA1A322D3105 /* ClipChips.swift */; };
 		BF081A3591467809EC839078 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2AF10B991F6600D17760B644 /* SettingsView.swift */; };
 		BF50AF6B8D8D1D5E89097A68 /* RecommendationPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 075F6858BA226D105AA47442 /* RecommendationPanel.swift */; };
 		BF58EAFF2DE5684C36E1270D /* PendingScenariosE2ETests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2679503D77A538E81CAFED55 /* PendingScenariosE2ETests.swift */; };
@@ -228,6 +229,7 @@
 		ED86C8462FA285929BB5D83B /* WatchConnectivityBridgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5763584CB5FE92DAB00C7C57 /* WatchConnectivityBridgeTests.swift */; };
 		EDE171E7820383DA63BE86F7 /* ClipComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1025A58EC112B03735FA92C8 /* ClipComposer.swift */; };
 		EE49457CC13C07D3BF6CCEDD /* DeliveryChecksTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24959CB110C9FBD30D2717F6 /* DeliveryChecksTests.swift */; };
+		EE95A1C824FC1D5890167FDD /* ClipComposerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FDD63BC9F51C65766163D62 /* ClipComposerTests.swift */; };
 		F41988AFB951764121A3B9D6 /* AppCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1E7FBAD4AE7AF8E526AC62E /* AppCoordinator.swift */; };
 		F558252EF9A0A316B017B249 /* ExerciseImageFormatTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88FA93322E65754B4635F934 /* ExerciseImageFormatTests.swift */; };
 		F5926B33AF8C019BC3EEB826 /* ExerciseCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F07A48DFDFE814C899E5E434 /* ExerciseCardView.swift */; };
@@ -272,6 +274,7 @@
 		0A05B976C9CA7CCBCC693097 /* SummaryEntryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SummaryEntryView.swift; sourceTree = "<group>"; };
 		0CC31D20DBDF3FA8B847BB83 /* ClipConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipConverter.swift; sourceTree = "<group>"; };
 		0DD82DA77B4FEC76B11CA4C7 /* CoachHintE2ERenderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoachHintE2ERenderTests.swift; sourceTree = "<group>"; };
+		0FDD63BC9F51C65766163D62 /* ClipComposerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipComposerTests.swift; sourceTree = "<group>"; };
 		1025A58EC112B03735FA92C8 /* ClipComposer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipComposer.swift; sourceTree = "<group>"; };
 		106E885F001643496792F9ED /* ControlEventOutboxTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlEventOutboxTests.swift; sourceTree = "<group>"; };
 		146E88348A92657125F1592E /* ChatImageMappingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatImageMappingTests.swift; sourceTree = "<group>"; };
@@ -288,6 +291,7 @@
 		1DEE7B678DE38F9253E0F483 /* SpeechSynthesizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechSynthesizer.swift; sourceTree = "<group>"; };
 		1FEDDA61FF05A486C8F95F98 /* AppV2Bootstrap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppV2Bootstrap.swift; sourceTree = "<group>"; };
 		2250C57E19EC871F52553D27 /* ServerConfigTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerConfigTests.swift; sourceTree = "<group>"; };
+		2278C80666ECBA1A322D3105 /* ClipChips.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipChips.swift; sourceTree = "<group>"; };
 		2391A3476E4DFEADD5B799AD /* FormUploads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormUploads.swift; sourceTree = "<group>"; };
 		24959CB110C9FBD30D2717F6 /* DeliveryChecksTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeliveryChecksTests.swift; sourceTree = "<group>"; };
 		24E75D5AB84CECDD2D10E119 /* TransportV2WorkoutInboundTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransportV2WorkoutInboundTests.swift; sourceTree = "<group>"; };
@@ -550,6 +554,7 @@
 			children = (
 				2C635D17DBD6BF940C89E024 /* AttachmentBar.swift */,
 				9F0295CB82FF20C8764842F6 /* CameraPicker.swift */,
+				2278C80666ECBA1A322D3105 /* ClipChips.swift */,
 				D143C002B57588022A97B39C /* CommandList.swift */,
 				E5DD83E71D9C3008ACBE81F2 /* ConnectionBanner.swift */,
 				F5420CA4F9BA4C813FF9E90B /* DeliveryChecks.swift */,
@@ -653,6 +658,7 @@
 				FC430323408B66D7F47AA5B8 /* ChatImageStoreTests.swift */,
 				6FD66A2437F0B2BEBD7D10FA /* ChatListItemTests.swift */,
 				D4F5269F585666FD6D8F3D6F /* ChatViewAgentFilterTests.swift */,
+				0FDD63BC9F51C65766163D62 /* ClipComposerTests.swift */,
 				372D5250F028044D295B3BB6 /* ClipConverterTests.swift */,
 				AC124EED9508E57C8C25B398 /* CoachHintRenderTests.swift */,
 				5114A888276D0E083FC387EB /* ContextBuilderTests.swift */,
@@ -1055,6 +1061,7 @@
 				855DBD4D65B38DEAF8208626 /* ChatListItem.swift in Sources */,
 				34E137370E4486A938FB89CA /* ChatPrewarmer.swift in Sources */,
 				08FB138313D1EC3412C3F20E /* ChatView.swift in Sources */,
+				BECDD5A25334DA1B249EAD35 /* ClipChips.swift in Sources */,
 				EDE171E7820383DA63BE86F7 /* ClipComposer.swift in Sources */,
 				E62F8E6C272BF3BE5AB83729 /* ClipConverter.swift in Sources */,
 				3594338BB7434135C1D4DB23 /* CommandList.swift in Sources */,
@@ -1175,6 +1182,7 @@
 				617682909F57CF4FA5FBFC89 /* ChatImageStoreTests.swift in Sources */,
 				B24B74F2D86B5F7D20354B2F /* ChatListItemTests.swift in Sources */,
 				F60AEA2782AA92F7604C222F /* ChatViewAgentFilterTests.swift in Sources */,
+				EE95A1C824FC1D5890167FDD /* ClipComposerTests.swift in Sources */,
 				2C0D0C0B2C4200CBB7816DDC /* ClipConverterTests.swift in Sources */,
 				501D267AF3286A98E4EDE610 /* CoachHintE2ERenderTests.swift in Sources */,
 				C426E6082C7F9DFC67BC02EB /* CoachHintRenderTests.swift in Sources */,

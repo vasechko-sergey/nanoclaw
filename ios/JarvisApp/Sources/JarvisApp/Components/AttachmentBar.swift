@@ -12,13 +12,19 @@ struct AttachmentPickers: ViewModifier {
     @Binding var showPhotos: Bool
     @Binding var showCamera: Bool
     @Binding var showDoc: Bool
+    /// Set in the chat with Payne only: there the picker offers videos too.
+    var clips: ClipComposer? = nil
+
+    static let mostPhotos = 5
 
     @State private var photoItems: [PhotosPickerItem] = []
 
     func body(content: Content) -> some View {
         content
-            .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: 5,
-                          matching: .images)
+            .photosPicker(isPresented: $showPhotos, selection: $photoItems,
+                          maxSelectionCount: clips == nil ? Self.mostPhotos : FormBatch.most,
+                          matching: clips == nil ? .images : .any(of: [.images, .videos]),
+                          preferredItemEncoding: clips == nil ? .automatic : .current)
             .onChange(of: photoItems) { loadPhotos() }
             .sheet(isPresented: $showCamera) {
                 CameraPicker { capture in
@@ -38,8 +44,9 @@ struct AttachmentPickers: ViewModifier {
     }
 
     private func loadPhotos() {
-        let items = photoItems
+        var items = photoItems
         photoItems = []
+        if let clips { items = takeClips(items, into: clips) }
         for item in items {
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self),
@@ -52,6 +59,27 @@ struct AttachmentPickers: ViewModifier {
             }
         }
         if !items.isEmpty { Theme.hapticSend() }
+    }
+
+    /// Videos go to the composer as files, one after another; the photos among the choice are given back.
+    /// `.current` above keeps a video as it was filmed, with its time of filming.
+    private func takeClips(_ items: [PhotosPickerItem], into clips: ClipComposer) -> [PhotosPickerItem] {
+        guard !items.isEmpty else { return [] }
+        let videos = items.filter { Self.isVideo($0.supportedContentTypes) }
+        let photos = items.filter { !Self.isVideo($0.supportedContentTypes) }
+        let sources = videos.map { item in
+            { () async throws -> URL in
+                guard let clip = try await item.loadTransferable(type: PickedClip.self) else { throw ClipConverter.Failure.noVideo }
+                return clip.url
+            }
+        }
+        Task { await clips.take(sources, photosLeftOut: max(0, photos.count - Self.mostPhotos)) }
+        return Array(photos.prefix(Self.mostPhotos))
+    }
+
+    /// A live photo has a movie inside and is a photo.
+    static func isVideo(_ types: [UTType]) -> Bool {
+        types.contains { $0.conforms(to: .movie) } && !types.contains { $0.conforms(to: .image) }
     }
 
     private func handleDocs(_ result: Result<[URL], Error>) {
@@ -71,8 +99,9 @@ extension View {
     func attachmentPickers(drafts: Binding<[DraftAttachment]>,
                            showPhotos: Binding<Bool>,
                            showCamera: Binding<Bool>,
-                           showDoc: Binding<Bool>) -> some View {
-        modifier(AttachmentPickers(drafts: drafts, showPhotos: showPhotos, showCamera: showCamera, showDoc: showDoc))
+                           showDoc: Binding<Bool>,
+                           clips: ClipComposer? = nil) -> some View {
+        modifier(AttachmentPickers(drafts: drafts, showPhotos: showPhotos, showCamera: showCamera, showDoc: showDoc, clips: clips))
     }
 }
 

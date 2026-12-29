@@ -9,6 +9,8 @@ struct UnifiedInputBar: View {
     @Binding var text: String
     @Binding var inputViaVoice: Bool
     @Binding var drafts: [DraftAttachment]
+    /// Workout clips, in the chat with Payne only.
+    var clips: ClipComposer? = nil
     let commands: [BotCommand]
     var isDisabled: Bool = false
     var enterToSend: Bool = true
@@ -33,7 +35,10 @@ struct UnifiedInputBar: View {
     @State private var showDoc = false
 
     private var isEmpty: Bool { text.trimmingCharacters(in: .whitespaces).isEmpty }
-    private var canSend: Bool { !isEmpty || !drafts.isEmpty }
+    private var canSend: Bool {
+        guard let clips else { return !isEmpty || !drafts.isEmpty }
+        return clips.loading == 0 && (!isEmpty || !drafts.isEmpty || clips.ready)
+    }
 
     private var filteredCommands: [BotCommand] {
         if showCommands { return commands }
@@ -63,6 +68,8 @@ struct UnifiedInputBar: View {
                 AttachmentChips(drafts: $drafts)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+
+            if let clips, !clips.isEmpty { ClipChips(composer: clips) }
 
             // Main input row
             HStack(spacing: Theme.scaled(6)) {
@@ -119,7 +126,7 @@ struct UnifiedInputBar: View {
         }
         .animation(.easeInOut(duration: 0.15), value: filteredCommands.isEmpty)
         .animation(.easeInOut(duration: 0.15), value: drafts.isEmpty)
-        .attachmentPickers(drafts: $drafts, showPhotos: $showPhotos, showCamera: $showCamera, showDoc: $showDoc)
+        .attachmentPickers(drafts: $drafts, showPhotos: $showPhotos, showCamera: $showCamera, showDoc: $showDoc, clips: clips)
         .onAppear {
             speech.onTranscript = { transcript in
                 text = transcript
@@ -168,7 +175,7 @@ struct UnifiedInputBar: View {
             if cameraAvailable {
                 Button { showCamera = true } label: { Label("Камера", systemImage: "camera") }
             }
-            Button { showPhotos = true } label: { Label("Фото", systemImage: "photo") }
+            Button { showPhotos = true } label: { Label(clips == nil ? "Фото" : "Фото и видео", systemImage: "photo") }
             Button { showDoc = true } label: { Label("Документ", systemImage: "doc") }
             Button { showCommands.toggle() } label: { Label("Команды", systemImage: "slash.circle") }
         } label: {
