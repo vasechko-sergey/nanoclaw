@@ -39,6 +39,38 @@ final class ClipConverterTests: XCTestCase {
         XCTAssertEqual(small.sha256, SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
     }
 
+    /// Where the coloured corners of `TinyVideo` end up: turned upright, scaled, nothing cut off.
+    func test_turnedClip_keepsItsPicture() async throws {
+        let source = dir.appendingPathComponent("a.mov"), target = dir.appendingPathComponent("a.mp4")
+        try await TinyVideo.make(at: source)
+        _ = try await ClipConverter.convert(source, to: target)
+        let frame = try await AVAssetImageGenerator(asset: AVURLAsset(url: target)).image(at: .zero).image
+        // Stored: red, green / blue, yellow. Shown a quarter turn to the right.
+        XCTAssertEqual(corners(of: frame), ["blue", "red", "yellow", "green"], "top left, top right, bottom left, bottom right")
+    }
+
+    private func corners(of image: CGImage) -> [String] {
+        var pixels = [UInt8](repeating: 0, count: image.width * image.height * 4)
+        let context = CGContext(data: &pixels, width: image.width, height: image.height, bitsPerComponent: 8,
+                                bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let inset = min(image.width, image.height) / 12
+        let left = inset, right = image.width - inset, top = inset, bottom = image.height - inset
+        return [(left, top), (right, top), (left, bottom), (right, bottom)].map { x, y in
+            let i = (y * image.width + x) * 4
+            let rgb = [pixels[i], pixels[i + 1], pixels[i + 2]].map(Int.init)
+            let high = rgb.map { $0 * 10 > rgb.max()! * 6 }
+            switch (high[0], high[1], high[2]) {
+            case (true, false, false): return "red"
+            case (false, true, false): return "green"
+            case (false, false, true): return "blue"
+            case (true, true, false): return "yellow"
+            default: return "\(rgb)"
+            }
+        }
+    }
+
     func test_smallClip_isNotMadeBigger() async throws {
         let source = dir.appendingPathComponent("a.mov"), target = dir.appendingPathComponent("a.mp4")
         try await TinyVideo.make(at: source, width: 640, height: 480, hdr: false, turned: false)
@@ -95,6 +127,7 @@ final class ClipConverterTests: XCTestCase {
         end.cancel()
         end.cancel()
         queue.sync {}                       // what the cancels put on the queue has run
+        XCTAssertEqual(times, 1)
         queue.sync { end.now() }            // the block comes after all
         XCTAssertEqual(times, 1)
     }
