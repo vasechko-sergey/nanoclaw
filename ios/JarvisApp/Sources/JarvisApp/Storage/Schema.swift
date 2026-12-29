@@ -225,6 +225,11 @@ enum Schema {
                 UPDATE inbound_dedup SET ws_at = received_at;
             """)
         }
+        m.registerMigration("v18-form-batch") { db in
+            // Workout clips on their way to Payne: a `FormBatch` as JSON in the
+            // row of the message that shows it. NULL = an ordinary message.
+            try db.execute(sql: "ALTER TABLE messages ADD COLUMN form_batch_json TEXT;")
+        }
         try m.migrate(writer)
     }
 }

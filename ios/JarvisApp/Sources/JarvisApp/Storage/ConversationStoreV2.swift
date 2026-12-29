@@ -31,6 +31,7 @@ struct StoredMessage: Equatable {
     var edited: Bool = false
     var voiceOnly: Bool = false
     var feedback: MessageFeedback = .none
+    var formBatchJSON: String? = nil
 }
 
 final class ConversationStoreV2 {
@@ -708,7 +709,8 @@ final class ConversationStoreV2 {
             workoutPlanJSON: row["workout_plan_json"],
             edited: row["edited"] ?? false,
             voiceOnly: row["voice_only"] ?? false,
-            feedback: MessageFeedback(rawValue: row["feedback"] ?? "") ?? .none
+            feedback: MessageFeedback(rawValue: row["feedback"] ?? "") ?? .none,
+            formBatchJSON: row["form_batch_json"]
         )
     }
 
