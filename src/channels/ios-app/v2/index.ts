@@ -38,6 +38,10 @@ import { ImageCache } from './image-cache.js';
 import { WsHandler } from './ws-handler.js';
 import { HealthRequestsStore } from './health-requests-store.js';
 import { createIosHttpHandler } from './http-handler.js';
+import { createFormRoutes } from './form-routes.js';
+import { clearParts } from '../../../modules/form-check/receive.js';
+import { sweepFormBatches } from '../../../modules/form-check/sweep.js';
+import { hasTrainer } from '../../../modules/form-check/trainer.js';
 import { PlanJsonSchema } from '../../../../shared/ios-app-protocol/index.js';
 import { MAX_ATTACHMENT_BYTES, type PlatformId, type ContextField } from './types.js';
 import { registerSummaryEmitter } from '../../../modules/summary-notify/emit-registry.js';
@@ -51,6 +55,9 @@ import { pluralRu } from '../../../modules/summary-notify/detector.js';
 // app UI is fully on TransportV2, legacy registration is removed and the
 // channel_type for those messaging_groups gets migrated to `ios-app-v2`.
 const CHANNEL_TYPE = 'ios-app-v2';
+
+/** How long one HTTP request may take to come in. Node's own five minutes cut a 40 MB clip on a slow mobile link. */
+const HTTP_REQUEST_TIMEOUT_MS = 30 * 60_000;
 
 function mimeFromFilename(name: string): string {
   const ext = path.extname(name).toLowerCase();
@@ -496,6 +503,7 @@ function createV2Adapter(): ChannelAdapter | null {
         }
       }
 
+      clearParts();
       const httpHandler = createIosHttpHandler({
         // Identity for protected routes comes from the bearer token — same
         // registry the WS path uses. Per-person paths derive from person_key.
@@ -508,10 +516,16 @@ function createV2Adapter(): ChannelAdapter | null {
         defaultAgentSlug,
         routeReply: (platform_id, agentId, text) =>
           routeChatToAgent({ platform_id, agent_group_id: agentId, thread_id: null, id: randomUUID(), text }),
+        formRoutes: createFormRoutes({
+          hasTrainer,
+          onStored: () => void sweepFormBatches(),
+          logWarn: logV2Warn,
+        }),
         log: logV2,
         logWarn: logV2Warn,
       });
       httpServer = http.createServer(httpHandler);
+      httpServer.requestTimeout = HTTP_REQUEST_TIMEOUT_MS;
 
       wss = new WebSocketServer({ server: httpServer });
       handler.attach(wss);
@@ -539,7 +553,10 @@ function createV2Adapter(): ChannelAdapter | null {
       }
       handler.shutdown();
       wss?.close();
-      await new Promise<void>((r) => httpServer?.close(() => r()));
+      await new Promise<void>((r) => {
+        httpServer?.close(() => r());
+        httpServer?.closeAllConnections(); // a clip still coming in would hold the shutdown; the app sends it again
+      });
       db.raw.close();
     },
 

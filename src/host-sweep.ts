@@ -52,6 +52,7 @@ import { isContainerRunning, killContainer, onContainerExit, wakeContainer } fro
 import type { Session } from './types.js';
 import { runSummaryNotify } from './modules/summary-notify/sweep.js';
 import { DEFAULT_SUMMARY_CFG } from './modules/summary-notify/detector.js';
+import { sweepFormBatches } from './modules/form-check/sweep.js';
 import { getDb } from './db/index.js';
 
 /**
@@ -203,6 +204,10 @@ async function sweep(): Promise<void> {
   } catch (err) {
     log.error('Summary-notify sweep error', { err });
   }
+
+  // Workout clips: what is waiting, what is ready for the trainer. Has its own
+  // error handling, so it never skips the sessions below.
+  await sweepFormBatches();
 
   try {
     const sessions = getActiveSessions();
