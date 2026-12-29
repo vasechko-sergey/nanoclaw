@@ -67,6 +67,50 @@ final class ClipConverterTests: XCTestCase {
         } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
     }
 
+    /// A cancel may come at any moment of the copying, the app going to the background is one.
+    func test_cancelAtManyMoments_endsSoon_withoutACrash() async throws {
+        let source = dir.appendingPathComponent("a.mov"), target = dir.appendingPathComponent("a.mp4")
+        try await TinyVideo.make(at: source, seconds: 3)
+        _ = try await ClipConverter.convert(source, to: target)   // the decoder is warm, cancels land in its work
+        for i in 0..<30 {
+            let work = Task { try await ClipConverter.convert(source, to: target) }
+            try await Task.sleep(for: .milliseconds((i % 10) * 18))
+            let asked = Date()
+            work.cancel()
+            let result = await work.result
+            XCTAssertLessThan(Date().timeIntervalSince(asked), 1, "round \(i)")
+            switch result {
+            case .success(let small): XCTAssertGreaterThan(small.bytes, 0, "round \(i)")
+            case .failure(let error): XCTAssertTrue(error is CancellationError, "round \(i): \(error)")
+            }
+        }
+    }
+
+    /// A writer that failed may never call the copying block again. The cancel ends the copying by itself.
+    func test_end_comesOnCancel_thoughNobodyCallsAgain_andOnlyOnce() {
+        let queue = DispatchQueue(label: "test"), end = ClipConverter.End(on: queue)
+        var times = 0
+        queue.sync { end.arm { times += 1 } }
+        XCTAssertEqual(times, 0)
+        end.cancel()
+        end.cancel()
+        queue.sync {}                       // what the cancels put on the queue has run
+        queue.sync { end.now() }            // the block comes after all
+        XCTAssertEqual(times, 1)
+    }
+
+    func test_end_ofACancelThatCameFirst_comesAsSoonAsItIsArmed() {
+        let queue = DispatchQueue(label: "test"), end = ClipConverter.End(on: queue)
+        var times = 0
+        end.cancel()
+        queue.sync {}
+        queue.sync {
+            end.arm { times += 1 }
+            XCTAssertTrue(end.came)
+        }
+        XCTAssertEqual(times, 1)
+    }
+
     func test_facts_timeOfFilmingDurationAndPicture() async throws {
         let source = dir.appendingPathComponent("a.mov")
         try await TinyVideo.make(at: source)

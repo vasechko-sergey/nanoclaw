@@ -1,6 +1,7 @@
 import AVFoundation
 import CryptoKit
 import ImageIO
+import os
 import UniformTypeIdentifiers
 
 /// Reads what a clip tells about itself and makes it small enough for the host.
@@ -101,20 +102,28 @@ enum ClipConverter {
         guard writer.startWriting() else { throw writer.error ?? Failure.noVideo }
         writer.startSession(atSourceTime: .zero)
         let queue = DispatchQueue(label: "form-clip")
+        let end = End(on: queue)
         await withTaskCancellationHandler {
             await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-                input.requestMediaDataWhenReady(on: queue) {
-                    while input.isReadyForMoreMediaData {
-                        guard let frame = output.copyNextSampleBuffer(), input.append(frame) else {
-                            input.markAsFinished()
-                            done.resume()
-                            return
+                queue.sync {
+                    end.arm {
+                        input.markAsFinished()
+                        done.resume()
+                    }
+                    guard !end.came else { return }     // cancelled before it began
+                    input.requestMediaDataWhenReady(on: queue) {
+                        while !end.came && input.isReadyForMoreMediaData {
+                            guard !end.cancelled, let frame = output.copyNextSampleBuffer(), input.append(frame) else {
+                                end.now()
+                                return
+                            }
                         }
                     }
                 }
             }
         } onCancel: {
-            reader.cancelReading()
+            // Not `reader.cancelReading()` here: it must not run beside `copyNextSampleBuffer`.
+            end.cancel()
         }
         if Task.isCancelled || reader.status != .completed {
             reader.cancelReading()
@@ -128,6 +137,40 @@ enum ClipConverter {
         let small = try digest(target)
         guard small.bytes <= mostBytes else { throw Failure.tooBig }
         return small
+    }
+
+    /// The one end of the copying. The block that copies and a cancel both lead here, on `queue`; the first one counts.
+    /// A cancel does not wait for the block: a writer that failed (the encoder taken away in the background)
+    /// may never call it again.
+    final class End: @unchecked Sendable {
+        private let queue: DispatchQueue
+        private let stop = OSAllocatedUnfairLock(initialState: false)
+        private var act: (() -> Void)?          // on `queue` only
+        private(set) var came = false           // on `queue` only
+
+        init(on queue: DispatchQueue) { self.queue = queue }
+
+        var cancelled: Bool { stop.withLock { $0 } }
+
+        /// On `queue`. What the end does.
+        func arm(_ act: @escaping () -> Void) {
+            self.act = act
+            if cancelled { now() }
+        }
+
+        /// On `queue`.
+        func now() {
+            guard !came, let act else { return }
+            came = true
+            self.act = nil
+            act()
+        }
+
+        /// From anywhere. The block sees it before its next frame; if there is no next call, the queued end comes.
+        func cancel() {
+            stop.withLock { $0 = true }
+            queue.async { self.now() }
+        }
     }
 
     /// Read in pieces, never the whole clip at once.
