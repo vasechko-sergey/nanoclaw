@@ -41,7 +41,12 @@ function land(batch: string, n: number, at: number): string {
 }
 function arrive(batch: string, n: number, at: number): void {
   land(batch, n, at);
+  queue(batch, n, at);
+}
+/** As `queueClip`, at `at` by the test's clock. */
+function queue(batch: string, n: number, at: number): void {
   queueClip('p1', batch, n);
+  fs.utimesSync(path.join(dir.data, 'form-queue', `p1-${batch}-${n}.json`), at / 1000, at / 1000);
 }
 /** What the service does with a clip: verdict first, then the queue file goes. */
 function count(batch: string, n: number, at: number, state = 'done'): void {
@@ -104,7 +109,7 @@ describe('a batch that goes well', () => {
 
 describe('a batch that never gets complete', () => {
   it('is ready 30 minutes after the last upload, and once more after a late clip', async () => {
-    open(A, 3);
+    open(A, 3, 'посмотри темп');
     arrive(A, 1, T0);
     arrive(A, 2, T0 + 5 * MIN);
     count(A, 1, T0 + 12 * MIN);
@@ -113,7 +118,9 @@ describe('a batch that never gets complete', () => {
     expect(out).toEqual([]);
     await sweep(T0 + 35 * MIN);
     await sweep(T0 + 36 * MIN);
-    expect(out).toEqual([`form-ready-${A}-2 | Ролики готовы: партия ${A}`]);
+    expect(out).toEqual([
+      `form-ready-${A}-2 | Ролики готовы: партия ${A}\nБоец написал вместе с роликами: «посмотри темп»`,
+    ]);
 
     arrive(A, 3, T0 + 60 * MIN);
     await sweep(T0 + 60 * MIN);
@@ -216,6 +223,27 @@ describe('the counting stands still', () => {
     count(A, 2, T0 + 6 * QUIET_MS);
     await sweep(T0 + 6 * QUIET_MS);
     expect(out[2]).toContain('Ролики готовы');
+  });
+
+  it('is not said at once about a clip that was queued again by hand', async () => {
+    open(A, 3);
+    arrive(A, 1, T0);
+    count(A, 1, T0 + MIN);
+    queue(A, 1, T0 + 90 * MIN);
+    fs.writeFileSync(path.join(clipDir('p1', A, 1), 'status.json'), '{"state":"queued"}');
+    fs.utimesSync(path.join(clipDir('p1', A, 1), 'status.json'), (T0 + MIN) / 1000, (T0 + MIN) / 1000);
+    await sweep(T0 + 91 * MIN);
+    expect(out).toEqual([]);
+    await sweep(T0 + 90 * MIN + QUIET_MS);
+    expect(out).toEqual([`form-stuck-${A} | ${STUCK_LINE}`]);
+  });
+
+  it('says it again later when the line did not go out', async () => {
+    open(A, 2);
+    arrive(A, 1, T0);
+    await sweepFormBatches({ ...chat, sendLine: async () => false }, T0 + QUIET_MS);
+    await sweep(T0 + QUIET_MS + MIN);
+    expect(out).toEqual([`form-stuck-${A} | ${STUCK_LINE}`]);
   });
 
   it('is not said while frames are being written', async () => {

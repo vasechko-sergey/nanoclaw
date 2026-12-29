@@ -12,7 +12,7 @@
  */
 import { log } from '../../log.js';
 import { noteTold, unfinishedBatches, type FormBatch } from './batches.js';
-import { clipDir, clipsOf, lastMove, lastUpload, queueClip, queuedDirs } from './clips.js';
+import { clipDir, clipsOf, lastMove, lastQueued, lastUpload, queueClip, queuedDirs } from './clips.js';
 import { sendLine, tellTrainer } from './trainer.js';
 import { acceptedLine, readyMessage, STUCK_LINE } from './words.js';
 
@@ -67,7 +67,7 @@ async function sweepBatch(b: FormBatch, chat: FormChat, now: number): Promise<vo
       if (sent) noteTold(b, { accepted: 1 });
     }
     // The service takes the oldest clip first: while it works on another batch, this one is waiting, not stuck.
-    const moved = lastMove([...queue, ...clips.map((c) => clipDir(person, batch, c.n))]);
+    const moved = Math.max(lastQueued(), lastMove([...queue, ...clips.map((c) => clipDir(person, batch, c.n))]));
     if (!b.stuck_told && now - moved >= QUIET_MS) {
       log.warn('Form counting stands still', { batch, uncounted: uncounted.length });
       if (await chat.sendLine(b, `form-stuck-${batch}`, STUCK_LINE)) noteTold(b, { stuck_told: 1 });
@@ -77,7 +77,9 @@ async function sweepBatch(b: FormBatch, chat: FormChat, now: number): Promise<vo
 
   if (clips.length <= b.told_count) return; // no clip yet, or no new one since the trainer was told
   if (!allHere && now - lastUpload(person, batch) < QUIET_MS) return;
-  if (await chat.tellTrainer(b, `form-ready-${batch}-${clips.length}`, readyMessage(batch, b.text))) {
+  // The owner's text goes once: with a late clip the trainer would answer the same question again.
+  const message = readyMessage(batch, b.told_count === 0 ? b.text : '');
+  if (await chat.tellTrainer(b, `form-ready-${batch}-${clips.length}`, message)) {
     noteTold(b, { told_count: clips.length });
     log.info('Form batch ready, trainer told', { batch, clips: clips.length, of: b.of_count });
   }

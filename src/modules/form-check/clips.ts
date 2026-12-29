@@ -42,7 +42,14 @@ export function clipDir(person: string, batch: string, n: number): string {
 const queueFile = (person: string, batch: string, n: number): string =>
   path.join(QUEUE_DIR, `${person}-${batch}-${n}.json`);
 
-const mtime = (file: string): number => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+/** 0 for what is not there or cannot be looked at: one closed folder must not hide the life in the others. */
+function mtime(file: string): number {
+  try {
+    return fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  } catch {
+    return 0;
+  }
+}
 
 /**
  * The object in a JSON file, or {}. The trainer's container can write to the clip
@@ -118,14 +125,24 @@ export function queueClip(person: string, batch: string, n: number): void {
   fs.renameSync(`${file}.tmp`, file); // the service drops a queue file it cannot read
 }
 
-/** Folders of all clips in the queue, those of other batches too. */
-export function queuedDirs(): string[] {
+function queueFiles(): string[] {
   if (!fs.existsSync(QUEUE_DIR)) return [];
   return fs
     .readdirSync(QUEUE_DIR)
     .filter((f) => f.endsWith('.json'))
-    .map((f) => readJson(path.join(QUEUE_DIR, f)).clip_dir)
+    .map((f) => path.join(QUEUE_DIR, f));
+}
+
+/** Folders of all clips in the queue, those of other batches too. */
+export function queuedDirs(): string[] {
+  return queueFiles()
+    .map((f) => readJson(f).clip_dir)
     .filter((d): d is string => typeof d === 'string');
+}
+
+/** When a clip was last put into the queue, by the host or by hand, ms; 0 when the queue is empty. */
+export function lastQueued(): number {
+  return Math.max(0, ...queueFiles().map(mtime));
 }
 
 /** When the last clip of the batch came in, ms; 0 when none is left on disk. */

@@ -173,6 +173,21 @@ it('takes a batch, answers the owner, wakes the trainer', async () => {
   expect(forPhone()).toHaveLength(1); // the message to the trainer is not shown to the owner
 });
 
+it('comes up although a leftover cannot be removed', async () => {
+  await adapter.teardown();
+  const locked = path.join(dir.data, 'form-parts', 'locked');
+  fs.mkdirSync(locked, { recursive: true });
+  fs.writeFileSync(path.join(locked, 'half'), 'x');
+  fs.chmodSync(locked, 0o500);
+  try {
+    adapter = createV2Adapter()!;
+    await adapter.setup({} as ChannelSetup);
+    expect(await post('/ios/form/batch', JSON.stringify({ batch: BATCH, of: 1, text: '' }))).toBe(200);
+  } finally {
+    fs.chmodSync(locked, 0o700);
+  }
+});
+
 it('shuts down while a clip is coming in', async () => {
   await post('/ios/form/batch', JSON.stringify({ batch: BATCH, of: 1, text: '' }));
   const q = `batch=${BATCH}&n=1&shot_at=2026-12-29T03:03:31Z&duration=1&sha256=${'0'.repeat(64)}`;

@@ -14,7 +14,9 @@ vi.mock('../../container-runner.js', async () => ({
   wakeContainer,
 }));
 
+import { adapterRouteToAgent } from '../../adapter-route.js';
 import { closeDb, createAgentGroup, createMessagingGroup, initTestDb, runMigrations } from '../../db/index.js';
+import { getDb } from '../../db/connection.js';
 import { findSessionForAgent } from '../../db/sessions.js';
 import { setDeliveryAdapter, type ChannelDeliveryAdapter } from '../../delivery.js';
 import { inboundDbPath } from '../../session-manager.js';
@@ -23,6 +25,12 @@ import { addMember } from '../permissions/db/agent-group-members.js';
 import { upsertUser } from '../permissions/db/users.js';
 import type { FormBatch } from './batches.js';
 import { hasTrainer, sendLine, tellTrainer } from './trainer.js';
+
+// The real way, watched: one test makes it fail.
+vi.mock('../../adapter-route.js', async () => {
+  const actual = await vi.importActual<typeof import('../../adapter-route.js')>('../../adapter-route.js');
+  return { adapterRouteToAgent: vi.fn(actual.adapterRouteToAgent) };
+});
 
 const now = '2026-12-29T04:00:00.000Z';
 const P1 = 'ios-app-v2:p1';
@@ -73,6 +81,11 @@ it('a member has a trainer, others and unknown devices have none', () => {
   expect(hasTrainer('ios-app-v2:nobody')).toBe(false);
 });
 
+it('anyone has a trainer on a public channel', () => {
+  getDb().prepare("UPDATE messaging_groups SET unknown_sender_policy = 'public' WHERE platform_id = ?").run(P2);
+  expect(hasTrainer(P2)).toBe(true);
+});
+
 describe('sendLine', () => {
   it('goes to the app under its fixed id, as a message of the trainer', async () => {
     setDeliveryAdapter({ deliver });
@@ -111,6 +124,12 @@ describe('tellTrainer', () => {
     await tellTrainer(batch, 'form-ready-x-1', 'a');
     expect(await tellTrainer(batch, 'form-ready-x-1', 'a')).toBe(true);
     expect(inbound()).toHaveLength(1);
+  });
+
+  it('takes no other fault for sent', async () => {
+    const full = Object.assign(new Error('disk full'), { code: 'SQLITE_FULL' });
+    vi.mocked(adapterRouteToAgent).mockRejectedValueOnce(full);
+    await expect(tellTrainer(batch, 'form-ready-x-1', 'a')).rejects.toBe(full);
   });
 
   it('is not sent for a person without access', async () => {

@@ -18,6 +18,7 @@ import {
   clipsOf,
   hasClip,
   lastMove,
+  lastQueued,
   lastUpload,
   queueClip,
   queuedDirs,
@@ -143,6 +144,35 @@ describe('clips on disk', () => {
     fs.utimesSync(path.join(a, 'frames'), 300, 300);
     expect(lastMove([a, b])).toBe(300_000);
     expect(lastMove([])).toBe(0);
+  });
+});
+
+describe('what lies in the queue and cannot be read', () => {
+  it('counts a clip folder that is closed to the host as silent, not the others', () => {
+    const closed = put(1);
+    const open = put(2);
+    fs.utimesSync(path.join(open, 'clip.mp4'), 200, 200);
+    fs.chmodSync(closed, 0);
+    try {
+      expect(lastMove([closed, open])).toBe(200_000);
+    } finally {
+      fs.chmodSync(closed, 0o700);
+    }
+  });
+
+  it('passes over a queue file that says null', () => {
+    queueClip('p1', BATCH, 1);
+    fs.writeFileSync(path.join(QUEUE, 'odd.json'), 'null');
+    expect(queuedDirs()).toEqual([clipDir('p1', BATCH, 1)]);
+  });
+
+  it('knows when the last clip was queued', () => {
+    expect(lastQueued()).toBe(0);
+    queueClip('p1', BATCH, 1);
+    queueClip('p1', BATCH, 2);
+    fs.utimesSync(path.join(QUEUE, `p1-${BATCH}-1.json`), 300, 300);
+    fs.utimesSync(path.join(QUEUE, `p1-${BATCH}-2.json`), 100, 100);
+    expect(lastQueued()).toBe(300_000);
   });
 });
 

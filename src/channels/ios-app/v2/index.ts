@@ -503,7 +503,11 @@ function createV2Adapter(): ChannelAdapter | null {
         }
       }
 
-      clearParts();
+      try {
+        clearParts();
+      } catch (err) {
+        logV2Warn('form parts not cleared', { err: String(err) }); // housekeeping: never keeps the channel down
+      }
       const httpHandler = createIosHttpHandler({
         // Identity for protected routes comes from the bearer token — same
         // registry the WS path uses. Per-person paths derive from person_key.
