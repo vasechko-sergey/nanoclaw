@@ -130,7 +130,14 @@ export function createIosHttpHandler(deps: HttpHandlerDeps) {
   };
 
   return (req: http.IncomingMessage, res: http.ServerResponse): void => {
-    const url = new URL(req.url ?? '/', 'http://localhost');
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+    } catch {
+      // Not every request line is an address (`//` is none), and nobody else catches it here.
+      res.writeHead(400, { 'Content-Type': 'application/json' }).end('{"error":"bad request"}');
+      return;
+    }
 
     // Liveness — unauthenticated (load balancers, monitors, etc.). This
     // matches the legacy adapter's behavior.
