@@ -1,5 +1,22 @@
 import SwiftUI
 
+/// A line above the text field about something that was left out.
+struct NoticeLine: View {
+    let text: String
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: Theme.scaled(12)))
+            .fixedSize(horizontal: false, vertical: true)
+            .foregroundStyle(Theme.textSecondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Theme.scaled(12))
+            .padding(.bottom, Theme.scaled(6))
+    }
+}
+
 /// The chosen clips above the text field.
 struct ClipChips: View {
     let composer: ClipComposer
@@ -16,14 +33,7 @@ struct ClipChips: View {
                 }
             }
             if composer.loading > 0 { waiting }
-            if let notice = composer.notice {
-                Text(notice)
-                    .font(.system(size: Theme.scaled(12)))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .foregroundStyle(Theme.textSecondary)
-                    .padding(.horizontal, Theme.scaled(12))
-                    .padding(.bottom, Theme.scaled(6))
-            }
+            if let notice = composer.notice { NoticeLine(notice) }
         }
     }
 

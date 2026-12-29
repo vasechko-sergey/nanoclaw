@@ -55,7 +55,7 @@ struct MessageRow: View {
             case .image(let img, _):
                 imageRow(img)
             case .file(let info):
-                FileRow(info: info, isUser: isUser, isLast: isLast, agentId: message.agentId)
+                FileRow(info: info, isUser: isUser, isLast: isLast, agentId: message.agentId, onRetry: failedRetry)
             case .audio(let info):
                 // Audio note from server — render as a small file-style row with
                 // an audio icon. Actual playback is driven by AppCoordinator /
@@ -73,6 +73,12 @@ struct MessageRow: View {
             }
         }
         .id(message.id)
+    }
+
+    /// Only a failed one of our own: a file row shows no other delivery state.
+    private var failedRetry: (() -> Void)? {
+        guard isUser, message.deliveryStatus == .failed else { return nil }
+        return { onRetry?(message.rowId ?? message.id) }
     }
 
     // MARK: - Text row
@@ -487,6 +493,8 @@ struct FileRow: View {
     let isLast: Bool
     /// Row's `agent_id` slug — names and colors the sender. nil → JARVIS.
     var agentId: String? = nil
+    /// Set when the message was not sent.
+    var onRetry: (() -> Void)? = nil
 
     private var accent: Color { isUser ? Theme.avatarUserDot : SenderIdentity.accent(agentId) }
 
@@ -505,6 +513,7 @@ struct FileRow: View {
                             .tracking(0.5)
                             .foregroundStyle(isUser ? Theme.accentMedium : accent)
                         Spacer()
+                        if let onRetry { DeliveryChecks(status: .failed, onRetryTap: onRetry) }
                     }
 
                     HStack(spacing: 10) {

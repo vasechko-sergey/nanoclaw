@@ -11,6 +11,7 @@ struct UnifiedInputBar: View {
     @Binding var drafts: [DraftAttachment]
     /// Workout clips, in the chat with Payne only.
     var clips: ClipComposer? = nil
+    var intake: FileIntake? = nil
     let commands: [BotCommand]
     var isDisabled: Bool = false
     var enterToSend: Bool = true
@@ -57,6 +58,7 @@ struct UnifiedInputBar: View {
                 CommandList(commands: filteredCommands, onClose: showCommands ? { showCommands = false } : nil) { cmd in
                     showCommands = false
                     if let onCommand, !cmd.compose {
+                        intake?.clear()
                         text = ""
                         onCommand(cmd)
                     } else {
@@ -73,6 +75,7 @@ struct UnifiedInputBar: View {
             }
 
             if let clips, !clips.isEmpty { ClipChips(composer: clips) }
+            if let notice = intake?.notice { NoticeLine(notice).padding(.top, Theme.scaled(6)) }
 
             // Main input row
             HStack(spacing: Theme.scaled(6)) {
@@ -94,11 +97,11 @@ struct UnifiedInputBar: View {
                             if showCommands && !text.hasPrefix("/") { showCommands = false }
                             if enterToSend && text.contains("\n") {
                                 text = text.replacingOccurrences(of: "\n", with: "")
-                                if !isDisabled && canSend { Theme.hapticSend(); onSend() }
+                                if !isDisabled && canSend { Theme.hapticSend(); send() }
                             }
                         }
                         .onSubmit {
-                            if enterToSend && !isDisabled && canSend { Theme.hapticSend(); onSend() }
+                            if enterToSend && !isDisabled && canSend { Theme.hapticSend(); send() }
                         }
                         .submitLabel(enterToSend ? .send : .return)
                         .accessibilityIdentifier("message-input")
@@ -129,7 +132,8 @@ struct UnifiedInputBar: View {
         }
         .animation(.easeInOut(duration: 0.15), value: filteredCommands.isEmpty)
         .animation(.easeInOut(duration: 0.15), value: drafts.isEmpty)
-        .attachmentPickers(drafts: $drafts, showPhotos: $showPhotos, showCamera: $showCamera, showDoc: $showDoc, clips: clips)
+        .attachmentPickers(drafts: $drafts, showPhotos: $showPhotos, showCamera: $showCamera, showDoc: $showDoc, clips: clips,
+                           intake: intake)
         .onAppear {
             speech.onTranscript = { transcript in
                 text = transcript
@@ -171,6 +175,11 @@ struct UnifiedInputBar: View {
         }
     }
 
+    private func send() {
+        intake?.clear()
+        onSend()
+    }
+
     // MARK: – "+" button inside text field
 
     private var attachmentPlus: some View {
@@ -204,7 +213,7 @@ struct UnifiedInputBar: View {
                     speech.stop()
                 } else if canSend {
                     Theme.hapticSend()
-                    onSend()
+                    send()
                 } else if speech.isAvailable, !typed {
                     Theme.hapticSend()
                     speech.toggle()

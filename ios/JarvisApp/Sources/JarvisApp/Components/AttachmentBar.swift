@@ -14,6 +14,8 @@ struct AttachmentPickers: ViewModifier {
     @Binding var showDoc: Bool
     /// Set in the chat with Payne only: there the picker offers videos too.
     var clips: ClipComposer? = nil
+    /// Says what was too big to take. Nil where nothing shows it (the home screen).
+    var intake: FileIntake? = nil
 
     static let mostPhotos = 5
 
@@ -30,8 +32,9 @@ struct AttachmentPickers: ViewModifier {
                 CameraPicker { capture in
                     switch capture {
                     case .image(let img):
+                        intake?.clear()
                         if let d = DraftAttachment.image(img, name: "photo-\(Int(Date().timeIntervalSince1970)).jpg") {
-                            drafts.append(d)
+                            take(d)
                             Theme.hapticSend()
                         }
                     }
@@ -46,6 +49,7 @@ struct AttachmentPickers: ViewModifier {
     private func loadPhotos() {
         var items = photoItems
         photoItems = []
+        if !items.isEmpty { intake?.clear() }
         if let clips { items = takeClips(items, into: clips) }
         for item in items {
             Task {
@@ -53,7 +57,7 @@ struct AttachmentPickers: ViewModifier {
                    let img = UIImage(data: data) {
                     let name = "photo-\(Int(Date().timeIntervalSince1970)).jpg"
                     await MainActor.run {
-                        if let d = DraftAttachment.image(img, name: name) { drafts.append(d) }
+                        if let d = DraftAttachment.image(img, name: name) { take(d) }
                     }
                 }
             }
@@ -83,15 +87,14 @@ struct AttachmentPickers: ViewModifier {
     }
 
     private func handleDocs(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result else { return }
-        for url in urls {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url) else { continue }
-            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-            drafts.append(.file(data: data, name: url.lastPathComponent, mimeType: mime))
-        }
-        if !urls.isEmpty { Theme.hapticSend() }
+        guard case .success(let urls) = result, !urls.isEmpty else { return }
+        intake?.clear()
+        (intake ?? FileIntake()).add(files: urls, to: &drafts, videoHint: clips != nil)
+        Theme.hapticSend()
+    }
+
+    private func take(_ draft: DraftAttachment) {
+        (intake ?? FileIntake()).add(draft, to: &drafts, videoHint: clips != nil)
     }
 }
 
@@ -100,8 +103,10 @@ extension View {
                            showPhotos: Binding<Bool>,
                            showCamera: Binding<Bool>,
                            showDoc: Binding<Bool>,
-                           clips: ClipComposer? = nil) -> some View {
-        modifier(AttachmentPickers(drafts: drafts, showPhotos: showPhotos, showCamera: showCamera, showDoc: showDoc, clips: clips))
+                           clips: ClipComposer? = nil,
+                           intake: FileIntake? = nil) -> some View {
+        modifier(AttachmentPickers(drafts: drafts, showPhotos: showPhotos, showCamera: showCamera, showDoc: showDoc,
+                                   clips: clips, intake: intake))
     }
 }
 

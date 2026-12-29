@@ -235,6 +235,12 @@ actor TransportV2 {
         guard state == .authed else { return }
         let rows = try store.queuedOutbound(limit: 10)
         for row in rows {
+            // Never on the wire: the host would close the connection, and the row would come back at every
+            // connect. The pickers refuse such files; this stops a row that got in another way or earlier.
+            guard AttachmentLimit.fits(Self.attachmentBytes(row), beside: 0) else {
+                try store.markFailed(id: row.id, reason: "files over 30 MB")
+                continue
+            }
             let seq = try store.allocateNextSendSeq()
             try store.markSending(id: row.id, seq: seq)
             let env = makeMessageEnvelope(row: row, seq: seq)
@@ -510,6 +516,12 @@ actor TransportV2 {
                                  mime_type: s.mime_type, byte_size: s.byte_size,
                                  bytes_base64: b64, remote_id: s.remote_id)
         }
+    }
+
+    private static func attachmentBytes(_ row: StoredMessage) -> Int {
+        guard let json = row.attachmentsJSON,
+              let stored = try? JSONDecoder().decode([StoredAttachment].self, from: Data(json.utf8)) else { return 0 }
+        return stored.reduce(0) { $0 + $1.byte_size }
     }
 
     private func makeMessageEnvelope(row: StoredMessage, seq: Int) -> V2.Envelope {

@@ -35,6 +35,7 @@ struct ChatView: View {
     @State private var inputViaVoice   = false
     @State private var drafts: [DraftAttachment] = []
     @State private var clips = ClipComposer()
+    @State private var intake = FileIntake()
     @State private var fullScreenImage: FullScreenImagePresentation? = nil
     @State private var isScrolledUp = false
     @State private var scrollToBottomToken = 0
@@ -512,6 +513,7 @@ struct ChatView: View {
             // MARK: – Input (always visible — empty state shows orb+satellites above)
             UnifiedInputBar(text: $inputText, inputViaVoice: $inputViaVoice, drafts: $drafts,
                             clips: active.active == .payne ? clips : nil,
+                            intake: intake,
                             commands: BotCommand.visible(ws.commands, for: active.active), isDisabled: !ws.stackReady,
                             enterToSend: settings.enterToSend,
                             placeholder: "Спросить \(active.active.displayName)...",
@@ -749,6 +751,7 @@ struct ChatView: View {
             inputText = ""
             drafts = []
             clips.clear()
+            intake.clear()
             inputViaVoice = false
             recomputeVisibleMessages()
             loadActiveWorkoutRecord()
