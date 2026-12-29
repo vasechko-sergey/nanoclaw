@@ -18,7 +18,7 @@ struct FormBatch: Codable, Equatable {
         var tries = 0
         /// Set while the clip is being made small. Found at a start of the app: the app died in the front during it.
         var converting: Bool?
-        /// How often it did.
+        /// How often it did. A success does not take it back.
         var deaths: Int?
     }
 
@@ -136,8 +136,7 @@ struct FormBatch: Codable, Equatable {
     mutating func shrunk(_ n: Int, sha256: String) {
         guard let i = index(n) else { return }
         clips[i].sha256 = sha256
-        clips[i].converting = nil
-        clips[i].deaths = nil
+        clips[i].converting = nil     // `deaths` stays: only «Повторить» clears it
         clips[i].tries = 0
         clips[i].state = .ready
     }

@@ -473,7 +473,7 @@ final class FormSenderTests: XCTestCase {
         await until("then in their order") { calls.names == ["1.mov", "2.mov"] }
         await until("small") { self.batch?.clips[1].state != .original }
         XCTAssertNil(batch?.clips[0].converting)
-        XCTAssertNil(batch?.clips[0].deaths)
+        XCTAssertEqual(batch?.clips[0].deaths, 1, "kept, or a fault that comes and goes takes one death for each clip")
     }
 
     /// One life of the app that ends while the named clip is made small.
@@ -493,6 +493,30 @@ final class FormSenderTests: XCTestCase {
         XCTAssertEqual(calls.names, [])
         XCTAssertEqual(batch?.clips.map(\.state), [.failed, .failed, .failed, .failed])
         XCTAssertEqual(batch?.line, FormBatch.Line(text: "Не отправлено 4.", retry: true))
+    }
+
+    func test_whenTheDeadClipIsGivenUp_theHealthyOnesStillWait() async throws {
+        try await firstLife(of: 2, dyingOn: "1.mov")
+        await life(dyingOn: "1.mov")
+        let calls = Calls(), sender = makeSender(settle: .seconds(60), convert: dies(on: "none", calls))
+        sender.cameToFront()
+        await sender.resume()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(batch?.clips.map(\.state), [.failed, .original])
+        XCTAssertEqual(calls.names, [])
+    }
+
+    func test_aFinishedBatchThatHadADeath_holdsNothingBack() async throws {
+        let sender = makeSender()
+        try sender.send(drafts(1), text: "", at: date)
+        var done = try XCTUnwrap(batch)
+        done.clips[0].deaths = 1
+        done.clips[0].state = .sent
+        _ = try store.saveFormBatch(done)
+        let calls = Calls(), next = makeSender(settle: .seconds(60), convert: dies(on: "none", calls))
+        try next.send(drafts(1), text: "", at: date)
+        next.cameToFront()
+        await until("at once") { calls.names == ["1.mov"] }
     }
 
     func test_deathsInTwoBatches_giveUpWhatWaitsInBoth() throws {
@@ -533,7 +557,8 @@ final class FormSenderTests: XCTestCase {
     }
 
     func test_aBatchWhoseRowIsGone_doesNotHoldTheNext() async throws {
-        let calls = Calls(), sender = makeSender(convert: dies(on: "none", calls))
+        // With no wait, its end would call for the next batch by itself.
+        let calls = Calls(), sender = makeSender(settle: .seconds(60), convert: dies(on: "none", calls))
         try sender.send(drafts(1), text: "", at: date)
         try sender.send(drafts(2), text: "", at: date)
         let first = try XCTUnwrap(try store.formBatches().map(\.rowId).sorted().first)
