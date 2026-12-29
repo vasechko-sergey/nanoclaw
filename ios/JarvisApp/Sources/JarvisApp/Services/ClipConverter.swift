@@ -130,6 +130,8 @@ enum ClipConverter {
                         if writer.status == .writing { input.markAsFinished() }
                         done.resume()
                     }
+                    // Keep this line: after `markAsFinished` the call below ends the process, and the writer
+                    // may still say `.writing`, so the status does not tell.
                     guard !end.came else { return }     // cancelled before it began
                     guard writer.status == .writing else { return end.now() }
                     input.requestMediaDataWhenReady(on: queue) {

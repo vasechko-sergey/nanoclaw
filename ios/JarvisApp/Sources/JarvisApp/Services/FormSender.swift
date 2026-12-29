@@ -43,7 +43,12 @@ final class FormSender {
             Log.warn(.outbox, "form batches not read: \(error)")
         }
         // Here and not in `resume`: the news that the app is in front may come first and start the work.
-        for id in ids { change(id) { $0.foundMarks() } }
+        var died = false
+        for id in ids { change(id) { if $0.foundMarks() { died = true } } }
+        // Counted over all batches, else each waiting one would start a chain of deaths of its own.
+        if died && batches.values.flatMap(\.clips).filter({ $0.deaths != nil }).count > 1 {
+            for id in ids { change(id) { $0.giveUp() } }
+        }
         uploads.onReply = { [weak self] in self?.got($0, $1) }
     }
 
@@ -57,6 +62,7 @@ final class FormSender {
         }
         on(UIApplication.didBecomeActiveNotification) { $0.cameToFront() }
         on(UIApplication.didEnterBackgroundNotification) { $0.wentToBack() }
+        on(UIApplication.willTerminateNotification) { $0.wentToBack() }  // a swipe away is no death
         on(ConnectivityMonitor.changed) { $0.network(up: ConnectivityMonitor.shared.status != "offline") }
         network(up: ConnectivityMonitor.shared.status != "offline")
     }
@@ -149,13 +155,18 @@ final class FormSender {
 
     private func shrink() {
         guard work == nil else { return }
-        let held = !settled && settle > .zero
-        guard inFront, !interrupted, let id = ids.first(where: { batches[$0]?.nextOriginal(holdingSuspects: held) != nil }),
-              let clip = batches[id]?.nextOriginal(holdingSuspects: held) else { return ScreenAwake.set(false, for: "clips") }
+        // After a death nothing at all is made small until the app has stood a while: it must be usable first.
+        let held = !settled && settle > .zero && batches.values.contains { $0.clips.contains { $0.deaths != nil } }
+        guard inFront, !interrupted, !held, let id = ids.first(where: { batches[$0]?.nextOriginal != nil }),
+              let clip = batches[id]?.nextOriginal else { return ScreenAwake.set(false, for: "clips") }
+        // On disk before the work, or no work: if the app dies in it, the next start knows on which clip.
+        guard change(id, { $0.converting(clip.n, true) }) else {
+            change(id) { $0.converting(clip.n, false) }     // else it stays in memory and the clip never begins
+            if batches[id] == nil { return shrink() }       // the row is gone: on to the next batch
+            return ScreenAwake.set(false, for: "clips")
+        }
         ScreenAwake.set(true, for: "clips")
         let original = files.original(clip, of: id), small = files.small(clip.n, of: id)
-        // On disk before the work: if the app dies in it, the next start knows on which clip.
-        change(id) { $0.converting(clip.n, true) }
         working = (id, clip.n)
         work = Task {
             do {

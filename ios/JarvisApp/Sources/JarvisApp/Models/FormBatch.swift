@@ -109,24 +109,28 @@ struct FormBatch: Codable, Equatable {
 
     // MARK: – Making small
 
-    var nextOriginal: Clip? { nextOriginal(holdingSuspects: false) }
-
-    /// A suspect is a clip the app has died on: it waits until the app has stood for a while.
-    func nextOriginal(holdingSuspects held: Bool) -> Clip? {
-        problem == nil ? clips.first { $0.state == .original && !(held && $0.deaths != nil) } : nil
-    }
+    var nextOriginal: Clip? { problem == nil ? clips.first { $0.state == .original } : nil }
 
     mutating func converting(_ n: Int, _ on: Bool) { if let i = index(n) { clips[i].converting = on ? true : nil } }
 
     /// At a start of the app: a mark still there means the app died, in the front, while it made this clip small.
     /// The second time, the clip is given up like one that cannot be read.
-    mutating func foundMarks() {
+    /// True when there was one.
+    mutating func foundMarks() -> Bool {
+        var found = false
         for i in clips.indices where clips[i].converting == true {
+            found = true
             clips[i].converting = nil
             guard clips[i].state == .original else { continue }
             clips[i].deaths = (clips[i].deaths ?? 0) + 1
             if clips[i].deaths! >= 2 { clips[i].state = .failed }
         }
+        return found
+    }
+
+    /// The app died on more than one clip: it is not the file. What waits is given up until «Повторить».
+    mutating func giveUp() {
+        for i in clips.indices where clips[i].state == .original { clips[i].state = .failed }
     }
 
     mutating func shrunk(_ n: Int, sha256: String) {
