@@ -33,12 +33,14 @@ const PEOPLE: Record<string, { platform_id: string; person_key: string }> = {
 let server: http.Server;
 let free: number;
 const onStored = vi.fn();
+const logWarn = vi.fn();
 
 beforeEach(async () => {
   fs.rmSync(dir.data, { recursive: true, force: true });
   runMigrations(initTestDb());
   free = MIN_FREE_BYTES * 2;
   onStored.mockClear();
+  logWarn.mockClear();
   server = http.createServer(
     createIosHttpHandler({
       resolveToken: (raw) => PEOPLE[raw] ?? null,
@@ -52,7 +54,7 @@ beforeEach(async () => {
         hasTrainer: (pid) => pid !== 'ios-app-v2:p3',
         onStored,
         freeBytes: async () => free,
-        logWarn: () => {},
+        logWarn,
       }),
       log: () => {},
       logWarn: () => {},
@@ -275,6 +277,83 @@ describe('POST /ios/form/clip', () => {
     expect(files()).toEqual([]);
     expect(onStored).not.toHaveBeenCalled();
     expect(await send()).toEqual({ status: 200, json: { ok: true, of: 3, have: [1] } });
+  });
+});
+
+/**
+ * As nginx may ask: `Connection: close`, the whole body first, only then a look
+ * at the answer. Resolves with the status, or 0 when the answer was lost.
+ */
+function sendThenRead(url: string, token: string, body: Buffer): Promise<number> {
+  return new Promise((resolve) => {
+    const socket = net.connect((server.address() as AddressInfo).port, '127.0.0.1');
+    let answer = '';
+    socket.pause();
+    socket.on('error', () => {});
+    socket.on('data', (d) => (answer += d.toString('latin1')));
+    socket.on('close', () => resolve(Number(/^HTTP\/1\.1 (\d+)/.exec(answer)?.[1] ?? 0)));
+    socket.write(
+      `POST ${url} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\n` +
+        `Content-Length: ${body.length}\r\nConnection: close\r\n\r\n`,
+    );
+    socket.write(body, () => setTimeout(() => socket.resume(), 100));
+  });
+}
+
+describe('an answer given before the body has run out', () => {
+  const big = Buffer.alloc(8 * 1024 * 1024);
+
+  it('200 for a clip that is there', async () => {
+    await open();
+    await send();
+    expect(await sendThenRead(clipUrl(), 'tok-p1', big)).toBe(200);
+  });
+
+  it('401', async () => {
+    expect(await sendThenRead(clipUrl(), 'nobody', big)).toBe(401);
+  });
+
+  it('404', async () => {
+    expect(await sendThenRead(clipUrl(), 'tok-p1', big)).toBe(404);
+  });
+
+  it('413', async () => {
+    await open();
+    expect(await sendThenRead(clipUrl(), 'tok-p1', Buffer.alloc(MAX_CLIP_BYTES + 1))).toBe(413);
+  });
+
+  it('leaves nothing hanging when the client breaks off meanwhile', async () => {
+    const req = request('POST', clipUrl(), 'tok-p1', { 'Content-Length': BYTES.length });
+    req.on('error', () => {});
+    req.write(BYTES.subarray(0, 1000));
+    await vi.waitFor(() => expect(logWarn).toHaveBeenCalled()); // refused, the body is still coming
+    req.destroy();
+    const connections = (): Promise<number> => new Promise((r) => server.getConnections((_e, n) => r(n)));
+    await vi.waitFor(async () => expect(await connections()).toBe(0));
+  });
+});
+
+describe('what goes wrong', () => {
+  it('400 on an empty body', async () => {
+    await open();
+    const empty = createHash('sha256').digest('hex');
+    expect(await send('tok-p1', { sha256: empty }, Buffer.alloc(0))).toEqual({
+      status: 400,
+      json: { error: 'bad_request' },
+    });
+    expect(files()).toEqual([]);
+  });
+
+  it('logs a cut upload as cut, not as a fault of the host', async () => {
+    await open();
+    const req = request('POST', clipUrl(), 'tok-p1', { 'Content-Length': BYTES.length });
+    req.on('error', () => {});
+    req.write(BYTES.subarray(0, 100_000));
+    const parts = path.join(dir.data, 'form-parts');
+    await vi.waitFor(() => expect(fs.readdirSync(parts)).toHaveLength(1));
+    req.destroy();
+    await vi.waitFor(() => expect(logWarn).toHaveBeenCalled());
+    expect(logWarn.mock.calls).toEqual([['form clip refused', { word: 'cut', batch: BATCH, n: 1 }]]);
   });
 });
 

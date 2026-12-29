@@ -17,3 +17,18 @@ export function readBody(req: http.IncomingMessage): Promise<string> {
     req.on('error', reject);
   });
 }
+
+/**
+ * Answers once the body has run out. With `Connection: close`, which is what
+ * nginx sends by default, Node drops the socket as soon as the answer is
+ * written: bytes still on their way turn that into a reset, and the answer is
+ * lost with it. A client that breaks off meanwhile gets nothing, and needs nothing.
+ */
+export function answerJson(req: http.IncomingMessage, res: http.ServerResponse, status: number, body: object): void {
+  const answer = (): void => {
+    res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+  };
+  if (req.complete) return answer();
+  req.once('end', answer);
+  req.resume();
+}

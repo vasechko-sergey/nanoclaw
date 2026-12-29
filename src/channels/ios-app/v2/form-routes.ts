@@ -14,7 +14,7 @@ import type http from 'node:http';
 import { getBatch, openBatch, type FormBatch } from '../../../modules/form-check/batches.js';
 import { batchName, clipNumber, clipsOf, MAX_CLIPS } from '../../../modules/form-check/clips.js';
 import { receiveClip } from '../../../modules/form-check/receive.js';
-import { readBody } from './http-body.js';
+import { answerJson, readBody } from './http-body.js';
 
 const MAX_TEXT_CHARS = 4000;
 const MAX_SECONDS = 3600;
@@ -112,16 +112,13 @@ export function createFormRoutes(deps: FormRouteDeps): FormRoutes {
       },
       deps.freeBytes,
     );
-    if (verdict !== 'stored') throw new Refused(verdict);
+    if (verdict !== 'stored') throw new Refused(verdict === 'empty' ? 'bad_request' : verdict);
     deps.onStored();
     return batch;
   }
 
   return (req, res, url, who) => {
-    const send = (status: number, body: object): void => {
-      res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
-      req.resume(); // an answer given early: let the rest of the body run out, or the connection hangs
-    };
+    const send = (status: number, body: object): void => answerJson(req, res, status, body);
     const run = async (): Promise<FormBatch | null> => {
       const route = `${req.method} ${url.pathname}`;
       if (!['POST /ios/form/batch', 'POST /ios/form/clip', 'GET /ios/form/batch'].includes(route)) return null;
@@ -135,13 +132,15 @@ export function createFormRoutes(deps: FormRouteDeps): FormRoutes {
         send(200, { ok: true, of: b.of_count, have: clipsOf(b.person_key, b.batch).map((c) => c.n) });
       })
       .catch((err: unknown) => {
+        // The connection went before the body was in: an everyday thing on a phone, not a fault here.
+        const cut = !(err instanceof Refused) && !req.complete && req.socket.destroyed;
         const word = err instanceof Refused ? err.word : 'internal';
         // No personal data here: the name of the batch is enough to find it.
         deps.logWarn('form clip refused', {
-          word,
+          word: cut ? 'cut' : word,
           batch: batchName(url.searchParams.get('batch')),
           n: clipNumber(url.searchParams.get('n')),
-          ...(word === 'internal' ? { err: String(err) } : {}),
+          ...(word === 'internal' && !cut ? { err: String(err) } : {}),
         });
         // A cut connection has nobody left to answer.
         if (!req.socket.destroyed && !res.headersSent) send(STATUS[word], { error: word });

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -100,6 +101,36 @@ describe('clips on disk', () => {
     expect(hasClip('p1', BATCH, 1)).toBe(true);
     expect(clipsOf('p1', BATCH)).toEqual([{ n: 1, state: 'done' }]);
     expect(lastUpload('p1', BATCH)).toBe(0);
+  });
+
+  // The trainer's container can write into the clip's folder. A status.json that
+  // blocks or never ends would stop the whole host.
+  it.each([
+    ['a pipe', (f: string) => void execFileSync('mkfifo', [f])],
+    ['a link to a device', (f: string) => fs.symlinkSync('/dev/null', f)],
+    [
+      'a link to a verdict',
+      (f: string) => {
+        fs.writeFileSync(`${f}.real`, '{"state":"done"}');
+        fs.symlinkSync(`${f}.real`, f);
+      },
+    ],
+    ['null', (f: string) => fs.writeFileSync(f, 'null')],
+    ['too long', (f: string) => fs.writeFileSync(f, JSON.stringify({ state: 'done', x: 'x'.repeat(65_536) }))],
+  ])('takes %s as status.json for no verdict', (_name, make) => {
+    make(path.join(put(1), 'status.json'));
+    expect(clipsOf('p1', BATCH)).toEqual([{ n: 1, state: 'lost' }]);
+  });
+
+  it.each(['form', `form/${BATCH}`, `form/${BATCH}/1`])('sees no clip behind a link at %s', (at) => {
+    const root = path.dirname(path.dirname(path.dirname(clipDir('p1', BATCH, 1))));
+    const link = path.join(root, at);
+    put(1);
+    const moved = path.join(dir.data, 'elsewhere');
+    fs.renameSync(link, moved);
+    fs.symlinkSync(moved, link);
+    expect(hasClip('p1', BATCH, 1)).toBe(false);
+    expect(clipsOf('p1', BATCH)).toEqual([]);
   });
 
   it('finds the last upload and the last sign of life', () => {

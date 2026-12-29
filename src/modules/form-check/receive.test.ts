@@ -114,14 +114,52 @@ describe('receiveClip', () => {
     expect(await freeBytes('/tmp')).toBeGreaterThan(0);
   });
 
-  it('does not follow a link in the agent folder', async () => {
+  it.each(['form', `form/${BATCH}`, `form/${BATCH}/1`])('makes nothing behind a link at %s', async (at) => {
     const outside = path.join(dir.data, 'outside');
     fs.mkdirSync(outside, { recursive: true });
-    const form = path.dirname(path.dirname(clipDir('p1', BATCH, 1)));
-    fs.mkdirSync(form, { recursive: true });
-    fs.symlinkSync(outside, path.join(form, BATCH));
+    const link = path.join(path.dirname(path.dirname(path.dirname(clipDir('p1', BATCH, 1)))), at);
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(outside, link);
     await expect(receiveClip(body(), upload(), plenty)).rejects.toThrow('link');
-    expect(fs.existsSync(path.join(outside, '1', 'clip.mp4'))).toBe(false);
+    expect(fs.readdirSync(outside)).toEqual([]);
+    expect(parts()).toEqual([]);
+  });
+
+  it('leaves no part behind when the clip cannot be put in its folder', async () => {
+    fs.mkdirSync(path.join(clipDir('p1', BATCH, 1), 'meta.json'), { recursive: true });
+    await expect(receiveClip(body(), upload(), plenty)).rejects.toThrow();
+    expect(parts()).toEqual([]);
+  });
+
+  it('has the clip on the disk before it gets its name', async () => {
+    const done: string[] = [];
+    const realOpen = fs.promises.open;
+    const realRename = fs.renameSync;
+    const open = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      const file = await realOpen(...args);
+      const sync = file.sync.bind(file);
+      file.sync = async () => {
+        await sync();
+        done.push('sync');
+      };
+      return file;
+    });
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(to).endsWith('clip.mp4')) done.push('rename');
+      realRename(from, to);
+    });
+    await receiveClip(body(), upload(), plenty);
+    open.mockRestore();
+    rename.mockRestore();
+    expect(done).toEqual(['sync', 'rename']);
+  });
+
+  it('does not take an empty body for a clip', async () => {
+    const empty = upload({ bytes: 0, sha256: createHash('sha256').digest('hex') });
+    expect(await receiveClip(Readable.from([]), empty, plenty)).toBe('empty');
+    expect(clipsOf('p1', BATCH)).toEqual([]);
+    expect(queuedDirs()).toEqual([]);
+    expect(parts()).toEqual([]);
   });
 
   it('forgets half clips at the start of the host', async () => {

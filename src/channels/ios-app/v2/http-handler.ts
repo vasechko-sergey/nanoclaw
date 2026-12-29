@@ -42,7 +42,7 @@ import type { FormRoutes } from './form-routes.js';
 import { healthRequestsDir, isSafeRequestId, scanHealthRequestFiles } from './health-requests-scan.js';
 import { openHealthDb, readHealthDays, readNightPulse } from './health-db.js';
 import type { HealthRequestsStore } from './health-requests-store.js';
-import { readBody } from './http-body.js';
+import { answerJson, readBody } from './http-body.js';
 import type { OutboundQueueRow } from './types.js';
 import { parseProfile } from './profiles.js';
 
@@ -141,10 +141,7 @@ export function createIosHttpHandler(deps: HttpHandlerDeps) {
 
     if (formRoutes && url.pathname.startsWith('/ios/form/')) {
       const id = authIdentity(req);
-      if (!id) {
-        res.writeHead(401, { 'Content-Type': 'application/json' }).end('{"error":"unauthorized"}');
-        return;
-      }
+      if (!id) return answerJson(req, res, 401, { error: 'unauthorized' });
       formRoutes(req, res, url, id);
       return;
     }

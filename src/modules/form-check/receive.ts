@@ -10,8 +10,7 @@ import path from 'node:path';
 import type { Readable } from 'node:stream';
 
 import { DATA_DIR } from '../../config.js';
-import { userMemoryRoot } from '../../user-memory.js';
-import { clipDir, hasClip, queueClip, TRAINER } from './clips.js';
+import { hasClip, queueClip, realClipDir } from './clips.js';
 
 export const MAX_CLIP_BYTES = 40 * 1024 * 1024;
 /**
@@ -32,7 +31,7 @@ export interface ClipUpload {
   bytes: number | null;
 }
 
-export type Received = 'stored' | 'too_big' | 'checksum' | 'no_space';
+export type Received = 'stored' | 'too_big' | 'checksum' | 'empty' | 'no_space';
 
 export async function freeBytes(dir: string): Promise<number> {
   const s = await fs.promises.statfs(dir);
@@ -64,7 +63,7 @@ export async function receiveClip(body: Readable, clip: ClipUpload, free = freeB
     if ((err as NodeJS.ErrnoException).code === 'ENOSPC') return 'no_space';
     throw err;
   } finally {
-    fs.rmSync(part, { force: true });
+    for (const file of [part, `${part}.json`]) fs.rmSync(file, { force: true });
   }
 }
 
@@ -80,7 +79,10 @@ async function writePart(body: Readable, part: string, sha256: string): Promise<
       hash.update(chunk);
       await file.appendFile(chunk);
     }
-    return hash.digest('hex') === sha256 ? 'stored' : 'checksum';
+    if (size === 0) return 'empty'; // would take the number for good
+    if (hash.digest('hex') !== sha256) return 'checksum';
+    await file.sync(); // on the disk before it gets its name: the app deletes its copy on our 200
+    return 'stored';
   } finally {
     await file.close();
   }
@@ -89,11 +91,8 @@ async function writePart(body: Readable, part: string, sha256: string): Promise<
 /** Without a pause between the steps, so two uploads of one clip cannot both get here. */
 function place(part: string, { person, batch, n, meta }: ClipUpload): void {
   if (hasClip(person, batch, n)) return; // the same clip came in twice at once
-  const dir = clipDir(person, batch, n);
-  fs.mkdirSync(dir, { recursive: true });
-  // The agent's container can write to this tree. Do not follow a link it left there.
-  const real = path.join(fs.realpathSync(userMemoryRoot(person, TRAINER)), 'form', batch, String(n));
-  if (fs.realpathSync(dir) !== real) throw new Error('clip folder is a link');
+  const dir = realClipDir(person, batch, n, true);
+  if (!dir) throw new Error('clip folder is a link or not a folder');
   fs.writeFileSync(`${part}.json`, JSON.stringify(meta));
   fs.renameSync(`${part}.json`, path.join(dir, 'meta.json'));
   fs.renameSync(part, path.join(dir, 'clip.mp4')); // from here on the clip has arrived

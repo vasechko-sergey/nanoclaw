@@ -16,6 +16,7 @@ import { userMemoryRoot } from '../../user-memory.js';
 export const TRAINER = 'payne';
 export const MAX_CLIPS = 15;
 const QUEUE_DIR = path.join(DATA_DIR, 'form-queue');
+const MAX_JSON_BYTES = 64 * 1024;
 
 /** `lost`: arrived, but neither queued nor counted. The host died before it queued the clip. */
 export type ClipState = 'waiting' | 'lost' | 'done' | 'failed';
@@ -43,18 +44,54 @@ const queueFile = (person: string, batch: string, n: number): string =>
 
 const mtime = (file: string): number => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
 
+/**
+ * The object in a JSON file, or {}. The trainer's container can write to the clip
+ * folders, so what lies under the name may be a pipe, a link to an endless
+ * device or anything else: none of it may block the host or fill its memory.
+ */
 function readJson(file: string): Record<string, unknown> {
+  let fd: number | undefined;
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_JSON_BYTES) return {};
+    const bytes = Buffer.alloc(stat.size);
+    const value: unknown = JSON.parse(bytes.toString('utf8', 0, fs.readSync(fd, bytes)));
+    return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
   } catch {
     return {}; // not there, or not ours to repair
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+/**
+ * The clip's folder, when `form`, the batch and the number below the person's
+ * trainer folder are all real folders; null otherwise. The trainer's container
+ * can leave a link there, which is never followed. With `make` the missing ones
+ * are made, one by one, so nothing is ever made behind a link.
+ */
+export function realClipDir(person: string, batch: string, n: number, make = false): string | null {
+  let dir = userMemoryRoot(person, TRAINER);
+  if (make) fs.mkdirSync(dir, { recursive: true });
+  for (const name of ['form', batch, String(n)]) {
+    dir = path.join(dir, name);
+    let stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!stat && make) {
+      fs.mkdirSync(dir);
+      stat = fs.lstatSync(dir);
+    }
+    if (!stat?.isDirectory()) return null;
+  }
+  return dir;
 }
 
 /** The service deletes the video after 30 days and keeps status.json: the clip has arrived all the same. */
 export function hasClip(person: string, batch: string, n: number): boolean {
-  const dir = clipDir(person, batch, n);
-  return fs.existsSync(path.join(dir, 'clip.mp4')) || fs.existsSync(path.join(dir, 'status.json'));
+  const dir = realClipDir(person, batch, n);
+  const isFile = (name: string): boolean =>
+    fs.lstatSync(path.join(dir!, name), { throwIfNoEntry: false })?.isFile() ?? false;
+  return dir !== null && (isFile('clip.mp4') || isFile('status.json'));
 }
 
 export function clipsOf(person: string, batch: string): Clip[] {
