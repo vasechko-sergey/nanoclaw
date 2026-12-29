@@ -13,6 +13,9 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
     static var openSummaryBoard: (() -> Void)?
     static var openAgentChat: ((AgentIdentity) -> Void)?
 
+    /// The system finished uploads of workout clips while the app was away.
+    static var clipUploadsWoke: ((@escaping () -> Void) -> Void)?
+
     func application(
         _ app: UIApplication,
         didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
@@ -53,6 +56,12 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
             HealthSync.start()
         }
         return true
+    }
+
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        guard let woke = AppDelegate.clipUploadsWoke else { return completionHandler() }
+        woke(completionHandler)
     }
 
     // Show proactive pushes even while the app is foregrounded.

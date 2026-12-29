@@ -35,6 +35,9 @@ final class AppCoordinator {
     @ObservationIgnored private var chatStore: ConversationStoreV2?
     @ObservationIgnored private var didStartPrep = false
 
+    /// Workout clips for Payne. Nil only when the database could not be opened.
+    @ObservationIgnored private(set) var formSender: FormSender?
+
     /// Fix M: workout summary handoff — row id of the placeholder assistant
     /// message we injected after `workout_complete`, plus the timeout task
     /// that swaps its text if Payne stays silent. Both cleared when Payne's
@@ -107,6 +110,13 @@ final class AppCoordinator {
             NotificationReplySender.shared.configure(store: storage.store)
             // Pull path renders pulled messages into the chat via this store.
             PendingNotifications.chatStore = storage.store
+            // On every launch, background ones too: the system hands back what
+            // it sent for us only to a session made again.
+            let sender = FormSender(store: storage.store, files: .standard, uploads: FormSession.system)
+            sender.follow()
+            Task { await sender.resume() }
+            self.formSender = sender
+            AppDelegate.clipUploadsWoke = { done in FormSession.system.woken(done: done) }
         }
         self.ws = WebSocketClientV2(
             location: location,

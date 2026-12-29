@@ -34,6 +34,7 @@ struct ChatView: View {
     @State private var inputText       = ""
     @State private var inputViaVoice   = false
     @State private var drafts: [DraftAttachment] = []
+    @State private var clips = ClipComposer()
     @State private var fullScreenImage: FullScreenImagePresentation? = nil
     @State private var isScrolledUp = false
     @State private var scrollToBottomToken = 0
@@ -124,11 +125,35 @@ struct ChatView: View {
     /// Send the current draft (text + attachments) and reset input state.
     private func sendCurrent() {
         let trimmed = inputText.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty || !drafts.isEmpty else { return }
-        coordinator.sendMessage(trimmed, viaVoice: inputViaVoice, attachments: drafts, agentId: active.active.rawValue)
+        // Clips and the text typed with them are one batch; photos chosen together with them go as an ordinary message.
+        let withClips = active.active == .payne && clips.ready
+        if withClips, !sendClips(text: trimmed) { return }
+        let text = withClips ? "" : trimmed
+        guard withClips || !text.isEmpty || !drafts.isEmpty else { return }
+        if !text.isEmpty || !drafts.isEmpty {
+            coordinator.sendMessage(text, viaVoice: inputViaVoice, attachments: drafts, agentId: active.active.rawValue)
+        }
         inputText = ""
         inputViaVoice = false
         drafts = []
+    }
+
+    private func sendClips(text: String) -> Bool {
+        do {
+            guard let sender = coordinator.formSender else { throw CocoaError(.fileNoSuchFile) }
+            try sender.send(clips.clips, text: text)
+            clips.sent()
+            return true
+        } catch {
+            Log.warn(.outbox, "clips not taken: \(error)")
+            clips.say("Не получилось подготовить видео. Проверь, есть ли место на телефоне, и отправь ещё раз.")
+            return false
+        }
+    }
+
+    /// «Повторить» under a message: a batch of clips or an ordinary one.
+    private func retry(_ id: String) {
+        if let batch = FormBatch.id(ofRow: id) { coordinator.formSender?.retry(batch) } else { coordinator.ws.retrySend(id: id) }
     }
 
     /// A command picked from the list. Payne's `/workout` is answered here:
@@ -439,7 +464,7 @@ struct ChatView: View {
                             },
                             onWorkoutStart: { plan, messageId in openPlanCard(plan, messageId: messageId) },
                             onWorkoutCancel: { coordinator.markWorkoutCardDone(messageId: $0) },
-                            onRetry: { id in coordinator.ws.retrySend(id: id) },
+                            onRetry: retry,
                             onMessageRead: { id in ws.sendMessageRead(id) },
                             audioPlayer: coordinator.audioPlayer,
                             onScrolledUpChange: { setScrolledUp($0) },
@@ -485,6 +510,7 @@ struct ChatView: View {
 
             // MARK: – Input (always visible — empty state shows orb+satellites above)
             UnifiedInputBar(text: $inputText, inputViaVoice: $inputViaVoice, drafts: $drafts,
+                            clips: active.active == .payne ? clips : nil,
                             commands: BotCommand.visible(ws.commands, for: active.active), isDisabled: !ws.stackReady,
                             enterToSend: settings.enterToSend,
                             placeholder: "Спросить \(active.active.displayName)...",
@@ -721,6 +747,7 @@ struct ChatView: View {
             // agent's input and could be sent to the wrong agent.
             inputText = ""
             drafts = []
+            clips.clear()
             inputViaVoice = false
             recomputeVisibleMessages()
             loadActiveWorkoutRecord()
