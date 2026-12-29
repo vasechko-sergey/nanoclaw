@@ -12,7 +12,7 @@ Input: a queue file `<FORM_QUEUE>/<name>.json`
 {"clip_dir": "<FORM_ROOT>/<person>/payne/form/<batch>/<n>"}
 ```
 
-and `clip.mp4` in that folder. `<n>` is one or two digits. A queue file that points anywhere else, or to a folder that does not exist, is dropped with a line on stderr.
+and `clip.mp4` in that folder. `<n>` is one or two digits. A queue file that points anywhere else, to a folder that does not exist, or through a link below `FORM_ROOT`, is dropped with a line on stderr.
 
 The producer must write the queue file under another name (not ending in `.json`) and rename it into place, because an unreadable queue file is dropped.
 
@@ -26,7 +26,11 @@ Output, in the clip folder:
 
 Behaviour:
 
-- Clips are sampled at 5 frames per second, by timestamp.
+- Clips are sampled at 5 frames per second, by timestamp. A clip with more than 1600 frames (over five minutes) is failed at once and nothing of it is kept.
+- A clip is started only with 3 GB free on its disk. Without that the job stays queued, no attempt is used, one line is logged and the worker looks again every minute.
+- `frames/` and `points.json.gz` appear when the clip is done, not while it is counted. The time of `status.json` moves with every frame.
+- The clip folder can be written by others, so the worker trusts nothing in it: it works on the folder's descriptor, follows no link, reads only a regular `clip.mp4` and a `status.json` of at most 64 KB, and makes everything in `<FORM_QUEUE>/.work/` (emptied at each start) before moving it in. `FORM_QUEUE` and `FORM_ROOT` must therefore be on one file system.
+- A job whose status cannot be written stays queued, is logged and is left alone for ten minutes, so that the others go on. The worker does not exit over what lies in a folder.
 - Send SDR H.264: an HDR clip (HLG or PQ in the `colr` box of the video track) is failed at once, without a second attempt, because its brightness is decoded differently on Linux and macOS and the measurement goes wrong.
 - Queue files are taken oldest first. The queue file is removed once the clip is done or has failed for good.
 - A queued clip gets 2 attempts. This includes attempts where the process died. Queueing a `done` or `failed` clip again starts over.

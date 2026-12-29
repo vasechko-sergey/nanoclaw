@@ -364,3 +364,226 @@ def test_hdr_clip_fails_at_once_without_running_the_model(clip, transfer):
         "reason": "ролик в HDR, на нём замер ошибается: пришли его в обычном качестве (SDR)",
     }
     assert not frames and not job.exists() and not (d / "frames").exists()
+
+
+# ---- the clip's folder is not ours: the trainer's container can write to it ----
+
+PRECIOUS = b"a file of the host's user"
+
+
+@pytest.fixture
+def outside(tmp_path):
+    f = tmp_path / "precious"
+    f.write_bytes(PRECIOUS)
+    return f
+
+
+@pytest.mark.parametrize("name", ["status.json.tmp", "points.json.gz.tmp", "status.json", "points.json.gz"])
+def test_a_link_in_the_clip_folder_is_never_written_through(clip, outside, name):
+    d, job, root = clip
+    (d / name).symlink_to(outside)
+    worker.run_job(job, root, lambda im: PERSON)
+    assert outside.read_bytes() == PRECIOUS
+    assert status(d)["state"] == "done" and not (d / "points.json.gz").is_symlink()
+
+
+def test_a_link_under_the_name_of_a_coming_frame_leads_nowhere(clip, outside):
+    d, job, root = clip
+
+    def plant(im):
+        (d / "frames").mkdir(exist_ok=True)
+        if not (d / "frames" / "00003.jpg").is_symlink():
+            (d / "frames" / "00003.jpg").symlink_to(outside)
+        return PERSON
+
+    worker.run_job(job, root, plant)
+    assert outside.read_bytes() == PRECIOUS
+    assert status(d)["state"] == "done"
+    assert len(list((d / "frames").iterdir())) == 10 and not (d / "frames" / "00003.jpg").is_symlink()
+
+
+def test_a_link_in_place_of_the_frames_folder_is_replaced(clip, tmp_path):
+    d, job, root = clip
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "keep.jpg").write_bytes(PRECIOUS)
+    (d / "frames").symlink_to(other)
+    worker.run_job(job, root, lambda im: PERSON)
+    assert [p.name for p in other.iterdir()] == ["keep.jpg"]
+    assert not (d / "frames").is_symlink() and len(list((d / "frames").iterdir())) == 10
+
+
+@pytest.mark.parametrize("level", [0, 1, 2])  # <n>, <batch>, form
+def test_a_folder_swapped_during_the_count_leads_nowhere(clip, tmp_path, level):
+    d, job, root = clip
+    swapped, moved = [d, d.parent, d.parent.parent][level], tmp_path / "moved"
+    trap = tmp_path / "trap"
+    there = trap / d.relative_to(swapped)
+    there.mkdir(parents=True)
+
+    def swap(im):
+        if not swapped.is_symlink():
+            swapped.rename(moved)
+            swapped.symlink_to(trap)
+        return PERSON
+
+    worker.run_job(job, root, swap)
+    assert list(there.iterdir()) == []
+    real = moved / d.relative_to(swapped)
+    assert status(real)["state"] == "done" and (real / "points.json.gz").exists()
+
+
+def linked(d, tmp_path):
+    (d / "clip.mp4").rename(tmp_path / "video.mp4")
+    (d / "clip.mp4").symlink_to(tmp_path / "video.mp4")
+
+
+def piped(d, tmp_path):
+    (d / "clip.mp4").unlink()
+    os.mkfifo(d / "clip.mp4")
+
+
+def folder(d, tmp_path):
+    (d / "clip.mp4").unlink()
+    (d / "clip.mp4").mkdir()
+
+
+@pytest.mark.parametrize("make", [linked, piped, folder])
+def test_a_clip_that_is_not_a_regular_file_is_refused(clip, tmp_path, make):
+    d, job, root = clip
+    make(d, tmp_path)
+    seen = []
+    worker.run_job(job, root, seen.append)
+    assert (status(d)["state"], status(d)["attempt"]) == ("failed", 1) and not job.exists() and not seen
+
+
+@pytest.mark.parametrize("text", ["[]", "null", '"x"', "[" * 40000, '{"state": "running", "attempt": "2"}',
+                                  json.dumps({"state": "done", "x": "x" * 70000})])
+def test_an_odd_status_counts_as_none(clip, text):
+    d, job, root = clip
+    (d / "status.json").write_text(text)
+    worker.run_job(job, root, lambda im: PERSON)
+    assert (status(d)["state"], status(d)["attempt"]) == ("done", 1)
+
+
+def test_a_pipe_as_status_does_not_block(clip):
+    d, job, root = clip
+    os.mkfifo(d / "status.json")
+    worker.run_job(job, root, lambda im: PERSON)
+    assert status(d)["state"] == "done"
+
+
+def test_cleanup_takes_a_number_only_and_passes_over_odd_files(clip):
+    d, job, root = clip
+    for text in ('{"finished": "yesterday"}', "[]", '{"finished": true}', '{"finished": null}'):
+        (d / "status.json").write_text(text)
+        worker.cleanup(root, now=lambda: 10**10)
+        assert (d / "clip.mp4").exists()
+
+
+def test_cleanup_deletes_nothing_through_a_link(clip, tmp_path):
+    d, _, root = clip
+    victim = tmp_path / "victim"
+    (victim / "frames").mkdir(parents=True)
+    (victim / "clip.mp4").write_bytes(PRECIOUS)
+    (victim / "status.json").write_text('{"finished": 1}')
+    (d.parent / "2").symlink_to(victim)  # a clip folder that is a link
+    (d / "status.json").write_text('{"finished": 1}')
+    (d / "frames").symlink_to(victim)  # frames that are a link
+    worker.cleanup(root, now=lambda: 10**10)
+    assert (victim / "clip.mp4").exists() and (victim / "frames").exists()
+    assert not (d / "clip.mp4").exists() and not os.path.lexists(d / "frames")
+
+
+# ---- what one clip may cost ----
+
+def test_a_clip_over_five_minutes_is_refused_and_leaves_nothing(clip, monkeypatch):
+    d, job, root = clip
+    monkeypatch.setattr(worker, "MAX_FRAMES", 9)  # the clip has 10
+    worker.run_job(job, root, lambda im: PERSON)
+    assert (status(d)["state"], status(d)["reason"]) == ("failed", "ролик длиннее пяти минут, такой не считаю")
+    assert not job.exists()
+    assert sorted(p.name for p in d.iterdir()) == ["clip.mp4", "status.json"]
+    assert not (job.parent / ".work").exists()
+
+
+def test_as_many_frames_as_allowed_are_counted(clip, monkeypatch):
+    d, job, root = clip
+    monkeypatch.setattr(worker, "MAX_FRAMES", 10)
+    worker.run_job(job, root, lambda im: PERSON)
+    assert status(d)["state"] == "done"
+    assert worker.MIN_FREE == 3 * 1024**3
+
+
+def test_five_minutes_of_frames_is_the_limit():
+    assert worker.MAX_FRAMES == 1600
+
+
+def test_without_room_the_job_stays_and_no_attempt_is_used(clip, capsys):
+    d, job, root = clip
+    queue, memory, pauses = job.parent, {}, []
+    for _ in range(3):
+        assert worker.turn(queue, root, lambda im: PERSON, memory, sleep=pauses.append, free=lambda fd: worker.MIN_FREE - 1)
+    assert job.exists() and not (d / "status.json").exists()
+    assert pauses == [worker.PAUSE] * 3 and worker.PAUSE >= 30
+    assert capsys.readouterr().out.count("no room") == 1
+    assert worker.turn(queue, root, lambda im: PERSON, memory, sleep=pauses.append, free=lambda fd: worker.MIN_FREE)
+    assert status(d)["state"] == "done" and len(pauses) == 3
+
+
+def full(*args, **kwargs):
+    raise OSError(28, "No space left on device")
+
+
+def test_a_status_that_cannot_be_written_does_not_end_the_service(clip, monkeypatch, capsys):
+    d, job, root = clip
+    pauses = []
+    monkeypatch.setattr(worker, "write_json", full)
+    assert worker.turn(job.parent, root, full, {}, sleep=pauses.append)
+    assert job.exists() and pauses == [worker.PAUSE]
+    assert "No space left" in capsys.readouterr().err
+
+
+def test_a_job_that_is_stuck_is_put_aside_so_that_the_others_go_on(clip, tmp_path):
+    d, job, root = clip
+    (d / "status.json").mkdir()  # nothing can be written under this name
+    second = d.parent / "2"
+    second.mkdir()
+    (second / "clip.mp4").write_bytes((d / "clip.mp4").read_bytes())
+    later = job.parent / "z.json"
+    later.write_text(json.dumps({"clip_dir": str(second)}))
+    os.utime(job, (100, 100))
+    memory, now = {}, [1000.0]
+    turn = lambda: worker.turn(job.parent, root, lambda im: PERSON, memory, sleep=lambda s: None, clock=lambda: now[0])
+    assert turn() and job.exists()
+    assert turn() and status(second)["state"] == "done"
+    assert not turn()  # the stuck one waits
+    assert os.stat(job).st_mtime == 100  # the host takes a new time of a queue file for a sign of life
+    now[0] += worker.ASIDE
+    assert turn()
+
+
+def test_nothing_a_job_raises_ends_the_loop(clip, monkeypatch):
+    d, job, root = clip
+    monkeypatch.setattr(worker, "run_job", lambda *a, **k: 1 / 0)
+    assert worker.turn(job.parent, root, lambda im: PERSON, {}, sleep=lambda s: None)
+    assert job.exists()
+
+
+def test_status_is_touched_while_frames_are_made(clip):
+    d, job, root = clip
+    times = []
+
+    def watch(im):
+        times.append((d / "status.json").stat().st_mtime)
+        os.utime(d / "status.json", (100, 100))  # the next touch must bring it back to now
+        return PERSON
+
+    worker.run_job(job, root, watch)
+    assert len(times) == 10 and all(t > 100 for t in times)
+
+
+def test_work_left_by_a_service_that_died_is_removed_at_its_start(tmp_path):
+    (tmp_path / ".work" / "frames").mkdir(parents=True)
+    worker.clear_work(tmp_path)
+    assert not (tmp_path / ".work").exists()

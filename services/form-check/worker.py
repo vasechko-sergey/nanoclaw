@@ -3,6 +3,11 @@
 Queue file  <queue>/<name>.json  {"clip_dir": "<root>/<person>/payne/form/<batch>/<n>"}
 Reads       <clip_dir>/clip.mp4
 Writes      <clip_dir>/points.json.gz, frames/00000.jpg ..., status.json
+
+The trainer's container can write to the clip folder, the service runs outside
+any container. So nothing in that folder is trusted: it is opened once, without
+following a link, and used by its descriptor; whatever is written is made in
+<queue>/.work and moved in.
 """
 import gzip
 import json
@@ -10,6 +15,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import sys
 import time
 from pathlib import Path
@@ -23,12 +29,19 @@ FRAME_W = 540
 MAX_ATTEMPTS = 2
 KEEP_DAYS = 30
 YIELD_SLEEP = 2
+MAX_FRAMES = 1600  # five minutes at 5 frames a second, and some
+MIN_FREE = 3 * 1024**3  # bytes free on the disk of the clips before one is started
+MAX_JSON = 64 * 1024
+PAUSE = 60  # seconds to stand still after a job that had to stay in the queue
+ASIDE = 600  # seconds a job that nothing could be written for leaves the others alone
 MIN_READING, MAX_READING = 0.5, 5  # seconds a load reading may span
 CGROUP = "/sys/fs/cgroup"
 CLIP_DIR = re.compile(r"[\w-]+(/[\w-]+)?/payne/form/[\w-]{1,64}/\d{1,2}")
 
 
 HDR_REASON = "ролик в HDR, на нём замер ошибается: пришли его в обычном качестве (SDR)"
+LONG_REASON = "ролик длиннее пяти минут, такой не считаю"
+NOT_A_FILE_REASON = "вместо видео лежит не файл"
 
 
 class Rejected(ValueError):
@@ -44,91 +57,227 @@ def stop(signum, frame):
     raise Stop
 
 
-def write_json(path, data):
-    tmp = path.with_name(path.name + ".tmp")
+def write_json(folder, work, name, data):
+    """`name` in the folder `folder` (a descriptor). The rename replaces a link under that name, it does not follow it."""
+    tmp = work / name
     tmp.write_text(json.dumps(data, ensure_ascii=False))
-    os.replace(tmp, path)
+    os.replace(tmp, name, dst_dir_fd=folder)
 
 
-def read_json(path):
+def read_json(path, folder=None):
+    """The object in a JSON file of at most 64 KB, else {}. A link is not followed, a pipe not waited for."""
     try:
-        return json.loads(path.read_text())
-    except (OSError, ValueError):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JSON:
+                return {}
+            data = json.loads(os.read(fd, MAX_JSON))
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, RecursionError):
         return {}
+    return data if isinstance(data, dict) else {}
 
 
-def clip_dir(root, value):
-    """The job's folder, only if it is an existing clip folder under `root`."""
-    d = Path(os.path.realpath(value))
-    rel = os.path.relpath(d, os.path.realpath(root))
-    if not CLIP_DIR.fullmatch(rel) or not d.is_dir():
+def open_clip(root, value):
+    """A descriptor of the job's folder, only if it is an existing clip folder under `root` with no link on the way."""
+    if not isinstance(value, str) or not os.path.isabs(value):
         raise ValueError(f"not a clip folder: {value}")
-    if not os.access(d, os.W_OK):
-        raise ValueError("clip folder is not writable")
-    return d
+    for base in (os.path.abspath(root), os.path.realpath(root)):
+        rel = os.path.relpath(os.path.normpath(value), base)
+        if CLIP_DIR.fullmatch(rel):
+            break
+    else:
+        raise ValueError(f"not a clip folder: {value}")
+    folder = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for name in rel.split("/"):
+            below = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = below
+        if not os.access(".", os.W_OK, dir_fd=folder):
+            raise ValueError("clip folder is not writable")
+    except OSError:
+        os.close(folder)
+        raise ValueError(f"not a clip folder: {value}") from None
+    except ValueError:
+        os.close(folder)
+        raise
+    return folder
 
 
-def analyse(d, infer):
+def discard(name, folder):
+    """Removes what lies under `name` in the folder: a link goes itself, not what it points to."""
+    try:
+        if stat.S_ISDIR(os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode):
+            shutil.rmtree(name, dir_fd=folder)
+        else:
+            os.unlink(name, dir_fd=folder)
+    except FileNotFoundError:
+        pass
+
+
+def take_clip(folder, to):
+    """A second name for clip.mp4 in our own folder: what is read from then on cannot be swapped under the reader."""
+    try:
+        if not stat.S_ISREG(os.stat("clip.mp4", dir_fd=folder, follow_symlinks=False).st_mode):
+            raise Rejected(NOT_A_FILE_REASON)
+        os.link("clip.mp4", to, src_dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        raise ValueError("clip does not open") from None
+    if not stat.S_ISREG(os.lstat(to).st_mode):  # swapped between the two looks
+        raise Rejected(NOT_A_FILE_REASON)
+
+
+def touch(folder):
+    """A sign of life for the host, which takes a long silence for a counting that stands still."""
+    try:
+        os.utime("status.json", dir_fd=folder, follow_symlinks=False)
+    except OSError:
+        pass
+
+
+def analyse(folder, work, infer):
     """clip.mp4 -> frames/*.jpg and points.json.gz. Returns the number of frames."""
-    if colour.transfer(d / "clip.mp4") in colour.HDR:
+    video = work / "clip.mp4"
+    take_clip(folder, video)
+    if colour.transfer(video) in colour.HDR:
         raise Rejected(HDR_REASON)
-    frames_dir = d / "frames"
-    shutil.rmtree(frames_dir, ignore_errors=True)
+    frames_dir = work / "frames"
     frames_dir.mkdir()
     frames, size = [], None
-    for t, im in pose.sample(str(d / "clip.mp4")):
+    for t, im in pose.sample(str(video)):
+        if len(frames) == MAX_FRAMES:
+            raise Rejected(LONG_REASON)
         size = im.shape[1], im.shape[0]
         frames.append({"t": t, "people": infer(im)})
         small = cv2.resize(im, (FRAME_W, round(FRAME_W * size[1] / size[0])), interpolation=cv2.INTER_AREA)
         if not cv2.imwrite(str(frames_dir / f"{len(frames) - 1:05d}.jpg"), small, [cv2.IMWRITE_JPEG_QUALITY, 70]):
             raise OSError("frame write failed")
+        touch(folder)
     if not frames:
         raise ValueError("clip has no frames")
-    tmp = d / "points.json.gz.tmp"
-    with gzip.open(tmp, "wt") as f:
+    points = work / "points.json.gz"
+    with gzip.open(points, "wt") as f:
         json.dump({"w": size[0], "h": size[1], "fps": pose.FPS, "frames": frames}, f)
-    os.replace(tmp, d / "points.json.gz")
+    discard("frames", folder)
+    os.rename(frames_dir, "frames", dst_dir_fd=folder)
+    os.replace(points, "points.json.gz", dst_dir_fd=folder)
     return len(frames)
 
 
-def run_job(job, root, infer, now=time.time):
-    """One queue file. It is removed once the clip is done or has failed for good."""
-    try:
-        d = clip_dir(root, read_json(job)["clip_dir"])
-    except (KeyError, TypeError, ValueError) as e:
-        print(f"drop {job.name}: {e}", file=sys.stderr, flush=True)
-        job.unlink()
-        return
-    status = d / "status.json"
-    last = read_json(status)  # attempts count within one queue job: a done or failed clip starts over
-    attempt = (last.get("attempt", 0) if last.get("state") in ("running", "queued") else 0) + 1
+def free_bytes(folder):
+    disk = os.fstatvfs(folder)
+    return disk.f_bavail * disk.f_frsize
+
+
+def clear_work(queue):
+    shutil.rmtree(queue / ".work", ignore_errors=True)
+
+
+def count(job, folder, work, infer, now):
+    """The clip of one job: its status, and the job removed once the clip is done or has failed for good."""
+    def save(data):
+        write_json(folder, work, "status.json", data)
+
+    last = read_json("status.json", folder)  # attempts count within one queue job: a done or failed clip starts over
+    attempt = 1
+    if last.get("state") in ("running", "queued") and type(last.get("attempt")) is int:
+        attempt = max(0, last["attempt"]) + 1
     if attempt > MAX_ATTEMPTS:  # the process died twice on this clip
-        write_json(status, {"state": "failed", "attempt": attempt - 1, "reason": "worker died on this clip", "finished": now()})
+        save({"state": "failed", "attempt": attempt - 1, "reason": "worker died on this clip", "finished": now()})
         job.unlink()
         return
     t0 = now()
     try:
-        write_json(status, {"state": "running", "attempt": attempt, "started": t0})
-        n = analyse(d, infer)
+        save({"state": "running", "attempt": attempt, "started": t0})
+        n = analyse(folder, work, infer)
     except Stop:  # we were asked to stop: the job stays queued and this attempt does not count
-        write_json(status, {"state": "queued", "attempt": attempt - 1})
+        try:
+            save({"state": "queued", "attempt": attempt - 1})
+        except OSError as e:
+            print(f"{job.name}: {e}", file=sys.stderr, flush=True)
         raise
     except Exception as e:  # one bad clip must not stop the batch
         final = attempt >= MAX_ATTEMPTS or isinstance(e, Rejected)
-        write_json(status, {"state": "failed" if final else "queued", "attempt": attempt, "reason": str(e)[:300], "finished": now()})
+        save({"state": "failed" if final else "queued", "attempt": attempt, "reason": str(e)[:300], "finished": now()})
         if final:
             job.unlink()
         return
-    write_json(status, {"state": "done", "attempt": attempt, "frames": n, "seconds": round(now() - t0), "finished": now()})
+    save({"state": "done", "attempt": attempt, "frames": n, "seconds": round(now() - t0), "finished": now()})
     job.unlink()
+
+
+def run_job(job, root, infer, now=time.time, free=free_bytes):
+    """One queue file. Returns None, or why it stays in the queue and the caller should wait: "no room" or "stuck"."""
+    try:
+        folder = open_clip(root, read_json(job).get("clip_dir"))
+    except ValueError as e:
+        print(f"drop {job.name}: {e}", file=sys.stderr, flush=True)
+        job.unlink()
+        return None
+    work = job.parent / ".work"  # on the same disk as the clips: things are moved from here, not copied
+    try:
+        if free(folder) < MIN_FREE:
+            return "no room"
+        clear_work(job.parent)
+        work.mkdir()
+        count(job, folder, work, infer, now)
+        return None
+    except OSError as e:  # the status could not be written
+        print(f"{job.name} stays: {e}", file=sys.stderr, flush=True)
+        return "stuck"
+    finally:
+        clear_work(job.parent)
+        os.close(folder)
+
+
+def turn(queue, root, infer, memory, sleep=time.sleep, clock=time.monotonic, **job_args):
+    """Takes the oldest job there is to take. False when there was none.
+
+    `memory` is kept from one call to the next: which jobs are put aside until
+    when, and whether the lack of room has been said. A queue file is never
+    touched for that: the host reads its time.
+    """
+    jobs = sorted(
+        (p for p in queue.glob("*.json") if clock() >= memory.get(p.name, 0)),
+        key=lambda p: (p.stat().st_mtime, p.name),
+    )
+    if not jobs:
+        return False
+    job = jobs[0]
+    try:
+        left = run_job(job, root, infer, **job_args)
+    except Exception as e:  # nothing that lies in a folder may end the service: systemd would start it again and again
+        print(f"{job.name} stays: {e!r}", file=sys.stderr, flush=True)
+        left = "stuck"
+    if left == "no room" and not memory.get("short"):
+        print(f"no room: less than {MIN_FREE >> 30} GB free, the queue waits", flush=True)
+    memory["short"] = left == "no room"
+    if left == "stuck":
+        memory[job.name] = clock() + ASIDE
+    if left:
+        sleep(PAUSE)
+    return True
 
 
 def cleanup(root, now=time.time):
     """Video and frames live 30 days; joints, charts and history stay."""
     for status in Path(root).glob("**/payne/form/*/*/status.json"):
-        if now() - read_json(status).get("finished", now()) > KEEP_DAYS * 86400:
-            (status.parent / "clip.mp4").unlink(missing_ok=True)
-            shutil.rmtree(status.parent / "frames", ignore_errors=True)
+        try:
+            folder = open_clip(root, os.path.abspath(status.parent))
+        except ValueError:
+            continue
+        try:
+            finished = read_json("status.json", folder).get("finished")
+            if type(finished) in (int, float) and now() - finished > KEEP_DAYS * 86400:
+                discard("clip.mp4", folder)
+                discard("frames", folder)
+        except OSError as e:
+            print(f"not cleaned {status.parent}: {e}", file=sys.stderr, flush=True)
+        finally:
+            os.close(folder)
 
 
 def load_model(path, threads):
@@ -221,15 +370,17 @@ def serve():
     infer = load_model(os.environ["FORM_MODEL"], int(os.environ.get("FORM_THREADS", "2")))
     if others:
         infer = polite(infer, others, float(os.environ.get("FORM_YIELD_CORES", "0.5")))
+    clear_work(queue)
     print("form-check ready", flush=True)
-    cleaned = 0.0
+    cleaned, memory = 0.0, {}
     while True:
-        jobs = sorted(queue.glob("*.json"), key=lambda p: (p.stat().st_mtime, p.name))
-        if jobs:
-            run_job(jobs[0], root, infer)
+        if turn(queue, root, infer, memory):
             continue
         if time.time() - cleaned > 86400:
-            cleanup(root)
+            try:
+                cleanup(root)
+            except OSError as e:
+                print(f"cleanup: {e}", file=sys.stderr, flush=True)
             cleaned = time.time()
         time.sleep(5)
 
