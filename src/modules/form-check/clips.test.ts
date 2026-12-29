@@ -1,0 +1,135 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const dir = vi.hoisted(() => ({ data: `/tmp/nanoclaw-test-form-clips-${process.pid}` }));
+vi.mock('../../config.js', async () => ({
+  ...(await vi.importActual<object>('../../config.js')),
+  DATA_DIR: dir.data,
+}));
+
+import { closeDb, initTestDb, runMigrations } from '../../db/index.js';
+import { getBatch, noteTold, openBatch, unfinishedBatches } from './batches.js';
+import {
+  batchName,
+  clipDir,
+  clipNumber,
+  clipsOf,
+  hasClip,
+  lastMove,
+  lastUpload,
+  queueClip,
+  queuedDirs,
+} from './clips.js';
+
+const BATCH = '2026-12-29-101500';
+const QUEUE = path.join(dir.data, 'form-queue');
+
+function put(n: number, status?: object): string {
+  const d = clipDir('p1', BATCH, n);
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, 'clip.mp4'), 'made-up bytes');
+  if (status) fs.writeFileSync(path.join(d, 'status.json'), JSON.stringify(status));
+  return d;
+}
+
+beforeEach(() => {
+  fs.rmSync(dir.data, { recursive: true, force: true });
+  runMigrations(initTestDb());
+});
+afterEach(() => {
+  closeDb();
+  fs.rmSync(dir.data, { recursive: true, force: true });
+});
+
+describe('names from a request', () => {
+  it('takes a batch name of the contract only', () => {
+    expect(batchName(BATCH)).toBe(BATCH);
+    for (const bad of ['..', '../2026-12-29-101500', `${BATCH}/..`, `${BATCH}\n`, '2026-12-29', '', null, 7]) {
+      expect(batchName(bad)).toBeNull();
+    }
+  });
+
+  it('takes a clip number from 1 to 15 only', () => {
+    expect(clipNumber('1')).toBe(1);
+    expect(clipNumber('15')).toBe(15);
+    for (const bad of ['0', '16', '01', '-1', '1.0', '..', '1/..', '', null]) expect(clipNumber(bad)).toBeNull();
+  });
+});
+
+describe('clips on disk', () => {
+  it('puts a clip folder where the service will take it', () => {
+    const worker = fs.readFileSync('services/form-check/worker.py', 'utf8');
+    const pattern = /CLIP_DIR = re\.compile\(r"(.+)"\)/.exec(worker)![1];
+    const rel = path.relative(path.join(dir.data, 'user-memory'), clipDir('p1', BATCH, 15));
+    expect(rel).toMatch(new RegExp(`^(?:${pattern})$`));
+  });
+
+  it('writes the queue file whole and under one name', () => {
+    const d = put(3);
+    queueClip('p1', BATCH, 3);
+    queueClip('p1', BATCH, 3);
+    expect(fs.readdirSync(QUEUE)).toEqual([`p1-${BATCH}-3.json`]);
+    expect(JSON.parse(fs.readFileSync(path.join(QUEUE, `p1-${BATCH}-3.json`), 'utf8'))).toEqual({ clip_dir: d });
+    expect(queuedDirs()).toEqual([d]);
+  });
+
+  it('tells lost, waiting, done and failed clips apart', () => {
+    put(1);
+    put(2);
+    queueClip('p1', BATCH, 2);
+    put(3, { state: 'done' });
+    put(4, { state: 'failed', reason: 'x' });
+    put(5, { state: 'running' });
+    queueClip('p1', BATCH, 5);
+    // The verdict is written, the queue file not yet removed: still the service's.
+    put(6, { state: 'done' });
+    queueClip('p1', BATCH, 6);
+    expect(clipsOf('p1', BATCH)).toEqual([
+      { n: 1, state: 'lost' },
+      { n: 2, state: 'waiting' },
+      { n: 3, state: 'done' },
+      { n: 4, state: 'failed' },
+      { n: 5, state: 'waiting' },
+      { n: 6, state: 'waiting' },
+    ]);
+  });
+
+  it('counts a clip whose video was cleaned away as arrived', () => {
+    fs.rmSync(path.join(put(1, { state: 'done' }), 'clip.mp4'));
+    expect(hasClip('p1', BATCH, 1)).toBe(true);
+    expect(clipsOf('p1', BATCH)).toEqual([{ n: 1, state: 'done' }]);
+    expect(lastUpload('p1', BATCH)).toBe(0);
+  });
+
+  it('finds the last upload and the last sign of life', () => {
+    const a = put(1);
+    const b = put(2);
+    fs.utimesSync(path.join(a, 'clip.mp4'), 100, 100);
+    fs.utimesSync(path.join(b, 'clip.mp4'), 200, 200);
+    expect(lastUpload('p1', BATCH)).toBe(200_000);
+    fs.mkdirSync(path.join(a, 'frames'));
+    fs.utimesSync(path.join(a, 'frames'), 300, 300);
+    expect(lastMove([a, b])).toBe(300_000);
+    expect(lastMove([])).toBe(0);
+  });
+});
+
+describe('batches', () => {
+  const opened = { person_key: 'p1', batch: BATCH, platform_id: 'ios-app-v2:p1', of_count: 3, text: 'темп' };
+
+  it('keeps the first opening and separates people', () => {
+    openBatch(opened);
+    expect(openBatch({ ...opened, of_count: 9, text: 'другое' })).toMatchObject({ of_count: 3, text: 'темп' });
+    expect(getBatch('p2', BATCH)).toBeUndefined();
+  });
+
+  it('is unfinished until all its clips have been told', () => {
+    const b = openBatch(opened);
+    noteTold(b, { accepted: 1 });
+    noteTold(b, { told_count: 2 }); // the same old copy of the row: `accepted` must stay
+    expect(unfinishedBatches()).toMatchObject([{ batch: BATCH, accepted: 1, stuck_told: 0, told_count: 2 }]);
+    noteTold(b, { told_count: 3 });
+    expect(unfinishedBatches()).toEqual([]);
+  });
+});

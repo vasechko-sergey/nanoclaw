@@ -320,6 +320,27 @@ CREATE TABLE container_configs (
 - **Readers:** `src/container-config.ts`, `src/container-runner.ts`, `src/cli/dispatch.ts` (scope enforcement)
 - **Writers:** `src/db/container-configs.ts`, `src/modules/self-mod/apply.ts`, `src/backfill-container-configs.ts`
 
+### 1.16 `form_batches`
+
+One row per batch of workout clips the iOS app opened for a technique review: what is to come and what has been told. Which clips arrived and which are counted is not here, the clip folders say it (`src/modules/form-check/clips.ts`).
+
+```sql
+CREATE TABLE form_batches (
+  person_key  TEXT NOT NULL,
+  batch       TEXT NOT NULL,               -- YYYY-MM-DD-HHmmss, made by the app
+  platform_id TEXT NOT NULL,               -- the device that opened it, answers go there
+  of_count    INTEGER NOT NULL,
+  text        TEXT NOT NULL,
+  accepted    INTEGER NOT NULL DEFAULT 0,  -- the owner was told that all clips are in
+  stuck_told  INTEGER NOT NULL DEFAULT 0,  -- the owner was told that the counting stands still
+  told_count  INTEGER NOT NULL DEFAULT 0,  -- clips in the last message to the trainer
+  created_at  TEXT NOT NULL,
+  PRIMARY KEY (person_key, batch)
+);
+```
+
+- **Readers, writers:** `src/modules/form-check/batches.ts`
+
 ---
 
 ## 2. Migration system
@@ -341,6 +362,7 @@ Migrations live in `src/db/migrations/`, one file per migration. Runner: `runMig
 | 009 | `009-drop-pending-credentials.ts` | Drop the defunct `pending_credentials` table |
 | 014 | `014-container-configs.ts` | `container_configs` — per-agent-group container runtime config |
 | 015 | `015-cli-scope.ts` | `ALTER TABLE container_configs ADD COLUMN cli_scope` |
+| 025 | `025-form-batches.ts` | `form_batches` |
 
 Numbers 005 and 006 are intentionally absent — migrations were renumbered during early development.
 
