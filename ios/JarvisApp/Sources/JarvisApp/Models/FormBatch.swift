@@ -48,9 +48,10 @@ struct FormBatch: Codable, Equatable {
 
     /// Longer than the host takes: cut. The host counts in UTF-16.
     static func cut(_ text: String) -> String {
-        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        while t.utf16.count > longestText { t.removeLast() }
-        return t
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.utf16.count > longestText else { return t }
+        let limit = t.utf16.index(t.startIndex, offsetBy: longestText)
+        return String(t[..<t.rangeOfComposedCharacterSequence(at: limit).lowerBound])
     }
 
     /// Row id in `messages`.
@@ -77,6 +78,7 @@ struct FormBatch: Codable, Equatable {
 
     var line: Line {
         let all = clips.count, sent = count(.sent)
+        if sent == all { return Line(text: "Отправлено") }     // whatever stopped it, it is all there
         switch problem {
         case .oldServer: return Line(text: "Сервер пока не принимает видео.", retry: true)
         case .token: return Line(text: "Сервер не принял токен, проверь его в настройках.", retry: true)
@@ -91,7 +93,7 @@ struct FormBatch: Codable, Equatable {
                 ? Line(text: "Нет сети. Отправлено \(sent) из \(all), продолжу, когда появится")
                 : Line(text: "Отправляю: \(sent) из \(all). Экран можно погасить")
         }
-        return sent == all ? Line(text: "Отправлено") : Line(text: "Не отправлено \(all - sent).", retry: true)
+        return Line(text: "Не отправлено \(all - sent).", retry: true)
     }
 
     /// Share of the bar that is filled; nil when there is nothing to wait for.
@@ -131,7 +133,7 @@ struct FormBatch: Codable, Equatable {
     /// The small file is not there (a phone restored from a backup).
     mutating func lost(_ n: Int) { if let i = index(n) { clips[i].state = .failed } }
 
-    enum Reply: Equatable { case ok(have: [Int]), status(Int), noAnswer }
+    enum Reply: Equatable { case ok(have: [Int]?), status(Int), noAnswer }   // nil: the answer names no list
     enum Step: Equatable { case nothing, send(after: TimeInterval), stop }
 
     /// The host answered `POST /ios/form/batch`.
@@ -142,12 +144,16 @@ struct FormBatch: Codable, Equatable {
         case .ok(let have):
             opened = true
             openTries = 0
-            mark(have)
+            if let have {
+                mark(have)
+                takeBack(notIn: have)
+            }
             return toSend.isEmpty ? .nothing : .send(after: 0)
         case .status(404): return halt(.oldServer)  // this route never says 404 itself, so the host has no such route
         case .status(401): return halt(.token)
         case .status(403): return halt(.noPayne)
-        case .noAnswer, .status(422), .status(500...):
+        case .status(507): return halt(.noSpace)    // room does not come back within a minute
+        case .noAnswer, .status(408), .status(422), .status(500...):
             openTries += 1
             return openTries < Self.mostTries ? .send(after: Self.pause(openTries)) : halt(.refused)
         case .status: return halt(.refused)
@@ -168,8 +174,8 @@ struct FormBatch: Codable, Equatable {
         case .status(404):  // the host does not know the batch (yet)
             if !opening { opened = false }
             return again(i)
-        case .status(507) where clips[i].tries + 1 >= Self.mostTries: return halt(.noSpace)
-        case .noAnswer, .status(422), .status(500...): return again(i)
+        case .status(507): return halt(.noSpace)
+        case .noAnswer, .status(408), .status(422), .status(500...): return again(i)
         default:
             clips[i].state = .failed
             return .nothing
@@ -178,12 +184,20 @@ struct FormBatch: Codable, Equatable {
 
     /// The host answered `GET /ios/form/batch`, asked once after a start of the app.
     mutating func gotHave(_ reply: Reply) {
-        if case .ok(let have) = reply { mark(have) }
+        if case .ok(let have?) = reply { mark(have) }
         if reply == .status(404) { opened = false }
     }
 
     private mutating func mark(_ have: [Int]) {
         for i in clips.indices where have.contains(clips[i].n) { clips[i].state = .sent }
+    }
+
+    /// The host has forgotten what it had. The sender looks whether the small file is still there.
+    private mutating func takeBack(notIn have: [Int]) {
+        for i in clips.indices where clips[i].state == .sent && !have.contains(clips[i].n) {
+            clips[i].state = .ready
+            clips[i].tries = 0
+        }
     }
 
     private mutating func again(_ i: Int) -> Step {
@@ -208,15 +222,18 @@ struct FormBatch: Codable, Equatable {
     mutating func retry() {
         problem = nil
         openTries = 0
+        opening = false     // a cancelled opening gives no answer
         for i in clips.indices where clips[i].state != .sent {
             clips[i].tries = 0
-            if clips[i].state == .failed { clips[i].state = clips[i].sha256 == nil ? .original : .ready }
+            clips[i].state = clips[i].sha256 == nil ? .original : .ready
         }
     }
 
     /// The app was started anew: what the system no longer has is to be sent once more. The host takes a clip twice without harm.
     mutating func recover(running: Set<String>) {
         opening = running.contains(openName)
+        // Closing the app ends every upload under way: that says nothing against the network or the host.
+        for i in clips.indices where clips[i].state != .sent { clips[i].tries = 0 }
         for i in clips.indices where [.ready, .sending].contains(clips[i].state) {
             clips[i].state = running.contains(name(ofClip: clips[i].n)) ? .sending : .ready
         }

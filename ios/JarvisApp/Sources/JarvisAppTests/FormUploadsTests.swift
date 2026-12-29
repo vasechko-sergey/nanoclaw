@@ -38,7 +38,10 @@ final class FormUploadsTests: XCTestCase {
 
     func test_reply() {
         XCTAssertEqual(FormRequest.reply(status: 200, body: Data(#"{"ok":true,"of":10,"have":[1,2]}"#.utf8)), .ok(have: [1, 2]))
-        XCTAssertEqual(FormRequest.reply(status: 200, body: Data()), .ok(have: []))
+        // No list is not an empty list.
+        XCTAssertEqual(FormRequest.reply(status: 200, body: Data()), .ok(have: nil))
+        XCTAssertEqual(FormRequest.reply(status: 200, body: Data("<html>".utf8)), .ok(have: nil))
+        XCTAssertEqual(FormRequest.reply(status: 200, body: Data(#"{"ok":true,"have":[]}"#.utf8)), .ok(have: []))
         XCTAssertEqual(FormRequest.reply(status: 422, body: Data(#"{"error":"checksum"}"#.utf8)), .status(422))
     }
 
@@ -83,6 +86,65 @@ final class FormUploadsTests: XCTestCase {
         XCTAssertFalse(c.isDiscretionary)
         XCTAssertTrue(c.sessionSendsLaunchEvents)
         XCTAssertNotNil(c.identifier)
+        XCTAssertEqual(c.httpMaximumConnectionsPerHost, 1)
+    }
+
+    /// A task that is never started, to hand to the delegate methods.
+    private func task(of session: FormSession, name: String) -> URLSessionUploadTask {
+        let task = session.session.uploadTask(with: URLRequest(url: URL(string: "https://example.invalid")!), from: Data())
+        task.taskDescription = name
+        return task
+    }
+
+    func test_session_answersTheSystemOnce_inEitherOrder() {
+        let session = FormSession(HostStub.configuration)
+        let newsEnd = { session.urlSessionDidFinishEvents(forBackgroundURLSession: .shared) }
+        var early = 0, late = 0, next = 0
+        newsEnd()                                   // the news end before the app hands over
+        session.woken { early += 1 }
+        XCTAssertEqual(early, 1)
+        session.woken { late += 1 }
+        session.woken { late += 1 }
+        XCTAssertEqual(late, 0)
+        newsEnd()
+        newsEnd()
+        XCTAssertEqual([early, late], [1, 2])
+        // Something new arrives: the end seen before says nothing about it.
+        session.urlSession(session.session, task: task(of: session, name: "b/1"), didCompleteWithError: nil)
+        session.woken { next += 1 }
+        XCTAssertEqual(next, 0)
+        newsEnd()
+        XCTAssertEqual(next, 1)
+    }
+
+    func test_session_saysWhatEndedBadly_butNotWhatWeCancelled() {
+        let session = FormSession(HostStub.configuration)
+        var replies: [FormBatch.Reply] = []
+        session.onReply = { _, reply in replies.append(reply) }
+        let task = task(of: session, name: "b/1")
+        func end(_ code: Int, _ info: [String: Any] = [:]) {
+            session.urlSession(session.session, task: task, didCompleteWithError:
+                NSError(domain: NSURLErrorDomain, code: code, userInfo: info))
+        }
+        end(NSURLErrorCancelled)
+        XCTAssertEqual(replies, [])
+        end(NSURLErrorCancelled, [NSURLErrorBackgroundTaskCancelledReasonKey: 0])     // the system, not we
+        end(NSURLErrorTimedOut)
+        XCTAssertEqual(replies, [.noAnswer, .noAnswer])
+    }
+
+    func test_session_keepsThePause_andCountsOnlyWhatRuns() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("clip".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let session = FormSession(HostStub.configuration)     // the host is silent
+        session.start(try XCTUnwrap(FormRequest.open(token: "t")), file: file, name: "b/open", after: 60)
+        let started = await session.session.allTasks
+        XCTAssertEqual(try XCTUnwrap(started.first?.earliestBeginDate).timeIntervalSinceNow, 60, accuracy: 5)
+        _ = task(of: session, name: "b/1")          // made, not running
+        let running = await session.running()
+        XCTAssertEqual(running, ["b/open"])
+        session.session.invalidateAndCancel()
     }
 }
 

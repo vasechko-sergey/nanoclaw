@@ -120,15 +120,24 @@ final class FormBatchTests: XCTestCase {
         }
     }
 
-    func test_507_isTriedAgain_thenSaysThatThereIsNoRoom() {
+    func test_507_stopsAtTheFirstAnswer() {
         var b = batch(.sending, .sending)
         b.opened = true
-        for pause in [10.0, 60] {
-            XCTAssertEqual(b.gotClip(1, .status(507)), .send(after: pause))
-            b.handedOver(1)
-        }
         XCTAssertEqual(b.gotClip(1, .status(507)), .stop)
         XCTAssertEqual(b.line, FormBatch.Line(text: "На сервере кончилось место, видео не отправлены.", retry: true))
+        var c = batch(.sending)
+        c.opening = true
+        XCTAssertEqual(c.gotOpen(.status(507)), .stop)
+        XCTAssertEqual(c.problem, .noSpace)
+    }
+
+    func test_408_isLikeNoAnswer() {
+        var b = batch(.sending)
+        b.opened = true
+        XCTAssertEqual(b.gotClip(1, .status(408)), .send(after: 10))
+        var c = batch(.sending)
+        c.opening = true
+        XCTAssertEqual(c.gotOpen(.status(408)), .send(after: 10))
     }
 
     func test_413_and400_areShownAtOnce() {
@@ -195,6 +204,134 @@ final class FormBatchTests: XCTestCase {
         XCTAssertTrue(b.mustOpen)
         b.gotHave(.noAnswer)
         XCTAssertEqual(b.toSend.map(\.n), [2])
+    }
+
+    // MARK: after the review
+
+    /// The opening waits for its pause, a clip is refused: the cancel gives no answer for the opening.
+    func test_retry_opensAgain_thoughTheOpeningWasNeverAnswered() {
+        var b = batch(.sending)
+        b.opening = true
+        XCTAssertEqual(b.gotOpen(.status(502)), .send(after: 10))
+        b.opening = true
+        XCTAssertEqual(b.gotClip(1, .status(401)), .stop)
+        b.retry()
+        XCTAssertTrue(b.mustOpen)
+    }
+
+    func test_retry_takesUpAClipThatRecoverFoundUnderAStop() {
+        var b = batch(.ready, .original)
+        b.clips[1].sha256 = nil
+        b.problem = .token
+        b.recover(running: [b.name(ofClip: 1)])
+        b.clips[1].state = .sending
+        b.retry()
+        XCTAssertEqual(b.clips.map(\.state), [.ready, .original])
+    }
+
+    func test_allSent_winsOverAProblem() {
+        var b = batch(.sent, .sent)
+        b.problem = .token
+        XCTAssertEqual(b.line, FormBatch.Line(text: "Отправлено"))
+    }
+
+    func test_openAnswerWithAList_takesBackWhatTheHostDoesNotHave() {
+        var b = batch(.sent, .sent, .sending)
+        b.opening = true
+        XCTAssertEqual(b.gotOpen(.ok(have: [2])), .send(after: 0))
+        XCTAssertEqual(b.clips.map(\.state), [.ready, .sent, .sending])
+    }
+
+    func test_answerWithoutAList_changesNothing_andAClipCountsAsSent() {
+        var b = batch(.sent, .sending)
+        b.opening = true
+        XCTAssertEqual(b.gotOpen(.ok(have: nil)), .nothing)
+        XCTAssertTrue(b.opened)
+        XCTAssertEqual(b.clips.map(\.state), [.sent, .sending])
+        b.gotHave(.ok(have: nil))
+        XCTAssertEqual(b.clips.map(\.state), [.sent, .sending])
+        XCTAssertEqual(b.gotClip(2, .ok(have: nil)), .nothing)
+        XCTAssertTrue(b.isDone)
+    }
+
+    func test_restart_forgetsTheTriesOfWhatIsNotSent() {
+        var b = batch(.sending, .ready, .original, .sent)
+        for i in b.clips.indices { b.clips[i].tries = 2 }
+        b.recover(running: [])
+        XCTAssertEqual(b.clips.map(\.tries), [0, 0, 0, 2])
+    }
+
+    func test_cut_neverCutsACharacter() {
+        let start = String(repeating: "a", count: 3999)
+        for last in ["👨‍👩‍👧", "🇬🇪", "e\u{301}", "👍🏽"] {
+            XCTAssertEqual(FormBatch.cut(start + last + "tail"), start, last)
+        }
+        XCTAssertEqual(FormBatch.cut(start + "bc"), start + "b")
+    }
+
+    func test_cut_ofAHugeText_isQuick() {
+        let text = String(repeating: "я", count: 80_000)
+        let asked = Date()
+        XCTAssertEqual(FormBatch.cut(text).utf16.count, 4000)
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 0.5)
+    }
+
+    // MARK: lines that nothing else notices
+
+    func test_403_forAClip_stops() {
+        var b = batch(.sending)
+        b.opened = true
+        XCTAssertEqual(b.gotClip(1, .status(403)), .stop)
+        XCTAssertEqual(b.problem, .noPayne)
+    }
+
+    func test_openAnswer_endsTheOpening_clearsItsTries_andSends() {
+        var b = batch(.ready)
+        b.opening = true
+        XCTAssertEqual(b.gotOpen(.noAnswer), .send(after: 10))
+        XCTAssertFalse(b.opening)
+        b.opening = true
+        XCTAssertEqual(b.gotOpen(.ok(have: [])), .send(after: 0))
+        XCTAssertFalse(b.opening)
+        XCTAssertEqual(b.openTries, 0)
+    }
+
+    func test_afterAStop_anAnswerChangesNothing() {
+        var b = batch(.sending)
+        b.problem = .token
+        let before = b
+        XCTAssertEqual(b.gotClip(1, .noAnswer), .nothing)
+        XCTAssertEqual(b, before)
+        XCTAssertEqual(b.gotOpen(.ok(have: [1])), .nothing)
+        XCTAssertFalse(b.opened)
+    }
+
+    func test_retry_clearsTheProblemAndAllTries() {
+        var b = batch(.sending)
+        b.problem = .refused
+        b.openTries = 3
+        b.clips[0].tries = 2
+        b.retry()
+        XCTAssertNil(b.problem)
+        XCTAssertEqual(b.openTries, 0)
+        XCTAssertEqual(b.clips[0].tries, 0)
+    }
+
+    func test_shrunk_clearsTheTries_andALostClipFails() {
+        var b = batch(.original)
+        b.notShrunk(1)
+        b.shrunk(1, sha256: "s")
+        XCTAssertEqual(b.clips[0].tries, 0)
+        b.lost(1)
+        XCTAssertEqual(b.clips[0].state, .failed)
+    }
+
+    func test_restart_keepsARunningOpening_andAStopHoldsTheWork() {
+        var b = batch(.original)
+        b.recover(running: [b.openName])
+        XCTAssertTrue(b.opening)
+        b.problem = .token
+        XCTAssertNil(b.nextOriginal)
     }
 
     func test_json_roundTrip() throws {

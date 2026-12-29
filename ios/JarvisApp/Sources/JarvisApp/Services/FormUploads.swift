@@ -36,7 +36,7 @@ enum FormRequest {
     static func reply(status: Int, body: Data) -> FormBatch.Reply {
         struct Answer: Decodable { let have: [Int]? }
         guard status == 200 else { return .status(status) }
-        return .ok(have: (try? JSONDecoder().decode(Answer.self, from: body))?.have ?? [])
+        return .ok(have: (try? JSONDecoder().decode(Answer.self, from: body))?.have)
     }
 
     private static func post(_ url: URL, type: String, token: String) -> URLRequest {
@@ -67,15 +67,18 @@ final class FormSession: NSObject, FormUploads, URLSessionDataDelegate {
     static let system = FormSession()
 
     var onReply: ((String, FormBatch.Reply) -> Void)?
-    private var whenDrained: (() -> Void)?
+    private var whenDrained: [() -> Void] = []
+    private var drained = false     // the news ended and nobody was waiting yet
     private var bodies: [Int: Data] = [:]
-    private var session: URLSession!
+    private(set) var session: URLSession!    // read by tests
 
     nonisolated static var background: URLSessionConfiguration {
         let c = URLSessionConfiguration.background(withIdentifier: "dev.vasechko.jarvis.form-clips")
         c.isDiscretionary = false           // now, not when the phone is on a charger
         c.sessionSendsLaunchEvents = true
-        c.httpMaximumConnectionsPerHost = 1 // in turn: the batch is opened before its first clip
+        // In turn: the batch is opened before its first clip. That holds over HTTP/1.1 only (HTTP/2 puts all
+        // requests on the one connection), and that is why the proxy has no http2 for the app's host.
+        c.httpMaximumConnectionsPerHost = 1
         return c
     }
 
@@ -108,7 +111,11 @@ final class FormSession: NSObject, FormUploads, URLSessionDataDelegate {
     }
 
     /// The system woke the app for this session; `done` is called when all its news are handled.
-    func woken(done: @escaping () -> Void) { whenDrained = done }
+    func woken(done: @escaping () -> Void) {
+        guard drained else { return whenDrained.append(done) }
+        drained = false
+        done()
+    }
 
     // The delegate queue is the main one, see `init`.
 
@@ -118,6 +125,7 @@ final class FormSession: NSObject, FormUploads, URLSessionDataDelegate {
 
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         MainActor.assumeIsolated {
+            drained = false     // more news, its end is still to come
             let body = bodies.removeValue(forKey: task.taskIdentifier) ?? Data()
             guard let name = task.taskDescription else { return }
             if let error = error as NSError? {
@@ -135,8 +143,10 @@ final class FormSession: NSObject, FormUploads, URLSessionDataDelegate {
 
     nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         MainActor.assumeIsolated {
-            whenDrained?()
-            whenDrained = nil
+            let waiting = whenDrained
+            whenDrained = []
+            drained = waiting.isEmpty
+            for done in waiting { done() }
         }
     }
 }
