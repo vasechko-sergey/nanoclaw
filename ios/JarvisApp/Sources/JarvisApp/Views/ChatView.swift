@@ -133,6 +133,7 @@ struct ChatView: View {
         if !text.isEmpty || !drafts.isEmpty {
             coordinator.sendMessage(text, viaVoice: inputViaVoice, attachments: drafts, agentId: active.active.rawValue)
         }
+        if !withClips { clips.textSent() }
         inputText = ""
         inputViaVoice = false
         drafts = []

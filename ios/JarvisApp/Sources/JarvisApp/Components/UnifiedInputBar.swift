@@ -35,6 +35,9 @@ struct UnifiedInputBar: View {
     @State private var showDoc = false
 
     private var isEmpty: Bool { text.trimmingCharacters(in: .whitespaces).isEmpty }
+    /// Something is there to send. The right button is then the arrow, never the microphone:
+    /// dictation would replace the text.
+    private var typed: Bool { !isEmpty || !drafts.isEmpty }
     private var canSend: Bool {
         guard let clips else { return !isEmpty || !drafts.isEmpty }
         return clips.loading == 0 && (!isEmpty || !drafts.isEmpty || clips.ready)
@@ -194,6 +197,7 @@ struct UnifiedInputBar: View {
         VoiceButton(
             isRecording: speech.isRecording,
             canSend: canSend,
+            typed: typed,
             isAvailable: speech.isAvailable,
             onTap: {
                 if speech.isRecording {
@@ -201,7 +205,7 @@ struct UnifiedInputBar: View {
                 } else if canSend {
                     Theme.hapticSend()
                     onSend()
-                } else if speech.isAvailable {
+                } else if speech.isAvailable, !typed {
                     Theme.hapticSend()
                     speech.toggle()
                 }
@@ -220,6 +224,8 @@ struct UnifiedInputBar: View {
 private struct VoiceButton: View {
     let isRecording: Bool
     let canSend: Bool
+    /// With `canSend` false: the arrow is pale and waits for the clips.
+    let typed: Bool
     let isAvailable: Bool
     let onTap: () -> Void
 
@@ -230,18 +236,20 @@ private struct VoiceButton: View {
         isRecording ? .listening : .calm
     }
 
+    private var arrow: Bool { canSend || typed }
+
     var body: some View {
         Button(action: onTap) {
             ZStack {
-                if canSend && !isRecording {
+                if arrow && !isRecording {
                     // Send mode — accent circle + arrow
                     Circle()
-                        .fill(Theme.accent)
+                        .fill(Theme.accent.opacity(canSend ? 1 : 0.35))
                         .frame(width: orbSize, height: orbSize)
 
                     Image(systemName: "arrow.up")
                         .font(.system(size: Theme.scaled(18), weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.white.opacity(canSend ? 1 : 0.5))
                 } else {
                     // Orb mode — mini orb as the button
                     MiniOrbView(size: orbSize, mood: orbMood)
@@ -250,13 +258,14 @@ private struct VoiceButton: View {
             .frame(width: buttonSize, height: buttonSize)
             .contentShape(Circle())
         }
-        .disabled(!isAvailable && !canSend && !isRecording)
+        .disabled(!isRecording && !canSend && (typed || !isAvailable))
         .accessibilityLabel(
             isRecording ? "Остановить запись" :
-            canSend ? "Отправить" : "Голосовой ввод"
+            arrow ? "Отправить" : "Голосовой ввод"
         )
         .accessibilityIdentifier("send-btn")
         .animation(.easeInOut(duration: 0.25), value: canSend)
+        .animation(.easeInOut(duration: 0.25), value: arrow)
         .animation(.easeInOut(duration: 0.25), value: isRecording)
     }
 }

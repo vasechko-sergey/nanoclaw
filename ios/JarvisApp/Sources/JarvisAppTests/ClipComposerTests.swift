@@ -107,6 +107,129 @@ final class ClipComposerTests: XCTestCase {
         XCTAssertFalse(elsewhere.contains("Удалить видео"), "\(elsewhere)")
     }
 
+    // MARK: – While clips are still on the way
+
+    private final class Gate { var open = false }
+
+    private func held(_ gate: Gate, shotAt: String?) -> () async throws -> URL {
+        let make = source(shotAt: shotAt)
+        return {
+            while !gate.open { await Task.yield() }
+            return try await make()
+        }
+    }
+
+    private final class Field { var text = "спина"; var sends = 0 }
+
+    private func bar(_ field: Field, _ composer: ClipComposer, drafts: [DraftAttachment] = []) -> some View {
+        UnifiedInputBar(text: Binding(get: { field.text }, set: { field.text = $0 }), inputViaVoice: .constant(false),
+                        drafts: .constant(drafts), clips: composer, commands: [], autoStartVoice: .constant(false),
+                        onSend: { field.sends += 1 })
+    }
+
+    private func loading(_ composer: ClipComposer, _ gate: Gate) async -> Task<Void, Never> {
+        let work = Task { await composer.take([held(gate, shotAt: "2026-01-02T08:34:07+0530")]) }
+        while composer.loading == 0 { await Task.yield() }
+        return work
+    }
+
+    func test_inputBar_withTextWhileLoading_offersNoMicrophone() async throws {
+        let composer = ClipComposer(files: files), field = Field(), gate = Gate()
+        let work = await loading(composer, gate)
+        let screen = HostedView(bar(field, composer))
+        screen.snapshot("fix-pale-arrow")
+        let labels = screen.labels
+        XCTAssertTrue(labels.contains("Отправить"), "\(labels)")
+        XCTAssertFalse(labels.contains("Голосовой ввод"), "\(labels)")
+        let arrow = try XCTUnwrap(screen.elements.first { $0.accessibilityLabel == "Отправить" })
+        XCTAssertTrue(arrow.accessibilityTraits.contains(.notEnabled))
+        _ = arrow.accessibilityActivate()
+        XCTAssertEqual(field.text, "спина")
+        XCTAssertEqual(field.sends, 0)
+        gate.open = true
+        await work.value
+    }
+
+    func test_inputBar_whileLoading_photosGetTheArrow_anEmptyFieldTheMicrophone() async {
+        let composer = ClipComposer(files: files), field = Field(), gate = Gate()
+        let work = await loading(composer, gate)
+        let photos = HostedView(bar({ field.text = ""; return field }(), composer,
+                                    drafts: [.file(data: Data([1]), name: "a.txt", mimeType: "text/plain")])).labels
+        XCTAssertTrue(photos.contains("Отправить"), "\(photos)")
+        XCTAssertFalse(photos.contains("Голосовой ввод"), "\(photos)")
+        let empty = HostedView(bar(field, composer)).labels
+        XCTAssertTrue(empty.contains("Голосовой ввод"), "\(empty)")
+        gate.open = true
+        await work.value
+    }
+
+    func test_stopLoading_keepsWhatHasCome_andDropsTheLate() async throws {
+        let composer = ClipComposer(files: files), gate = Gate()
+        let work = Task {
+            await composer.take([source(shotAt: "2026-01-02T08:34:05+0530"), held(gate, shotAt: "2026-01-02T08:34:06+0530")])
+        }
+        while composer.clips.isEmpty { await Task.yield() }
+        let screen = HostedView(bar(Field(), composer))
+        screen.snapshot("fix-loading")
+        let stop = try XCTUnwrap(screen.elements.first { $0.accessibilityLabel == "Не ждать" })
+        XCTAssertTrue(stop.accessibilityActivate())
+        XCTAssertEqual(composer.loading, 0)
+        XCTAssertTrue(composer.ready)
+        gate.open = true
+        await work.value
+        XCTAssertEqual(composer.clips.count, 1)
+        XCTAssertEqual(draftFiles, 1)
+    }
+
+    // MARK: – The line about clips left out
+
+    private let noTime = "Без времени съёмки: "
+
+    func test_notice_addsUpOverPicksThatOverlap_inEitherOrder() async {
+        for firstEndsFirst in [true, false] {
+            let composer = ClipComposer(files: files), one = Gate(), two = Gate()
+            let first = Task { await composer.take([held(one, shotAt: nil)]) }
+            while composer.loading < 1 { await Task.yield() }
+            let second = Task { await composer.take([held(two, shotAt: nil)]) }
+            while composer.loading < 2 { await Task.yield() }
+            (firstEndsFirst ? one : two).open = true
+            await (firstEndsFirst ? first : second).value
+            (firstEndsFirst ? two : one).open = true
+            await (firstEndsFirst ? second : first).value
+            XCTAssertEqual(composer.notice?.hasPrefix(noTime + "2."), true, "\(composer.notice ?? "nil")")
+        }
+    }
+
+    func test_notice_staysOverAPickOfPhotos_andStartsAnewWithANewPickOfClips() async {
+        let composer = ClipComposer(files: files)
+        await composer.take([source(shotAt: nil)])
+        await composer.take([])
+        XCTAssertEqual(composer.notice?.hasPrefix(noTime + "1."), true, "\(composer.notice ?? "nil")")
+        await composer.take([], photosLeftOut: 2)
+        XCTAssertEqual(composer.notice?.hasPrefix(noTime + "1."), true)
+        XCTAssertEqual(composer.notice?.hasSuffix("лишних: 2."), true)
+        await composer.take([source(shotAt: nil)])
+        XCTAssertEqual(composer.notice?.hasPrefix(noTime + "1."), true, "\(composer.notice ?? "nil")")
+        XCTAssertEqual(composer.notice?.contains("фото"), false)
+    }
+
+    func test_notice_goesWithTheLastChip() async {
+        let composer = ClipComposer(files: files)
+        await composer.take([source(shotAt: "2026-01-02T08:34:05+0530"), source(shotAt: "2026-01-02T08:34:06+0530"), source(shotAt: nil)])
+        composer.remove(composer.clips[0])
+        XCTAssertNotNil(composer.notice)
+        composer.remove(composer.clips[0])
+        XCTAssertNil(composer.notice)
+        XCTAssertTrue(composer.isEmpty)
+    }
+
+    func test_notice_goesAfterATextSentAlone() async {
+        let composer = ClipComposer(files: files)
+        await composer.take([source(shotAt: nil)])
+        composer.textSent()
+        XCTAssertTrue(composer.isEmpty, "\(composer.notice ?? "nil")")
+    }
+
     func test_livePhoto_isAPhoto() {
         XCTAssertTrue(AttachmentPickers.isVideo([.quickTimeMovie]))
         XCTAssertTrue(AttachmentPickers.isVideo([.mpeg4Movie, .quickTimeMovie]))

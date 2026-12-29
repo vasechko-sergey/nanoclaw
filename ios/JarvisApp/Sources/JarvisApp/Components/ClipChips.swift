@@ -6,23 +6,16 @@ struct ClipChips: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if !composer.clips.isEmpty || composer.loading > 0 {
+            if !composer.clips.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: Theme.scaled(8)) {
                         ForEach(composer.clips) { chip($0) }
-                        if composer.loading > 0 {
-                            HStack(spacing: Theme.scaled(8)) {
-                                ProgressView()
-                                Text("Беру из Фото, осталось \(composer.loading)")
-                                    .font(.system(size: Theme.scaled(12)))
-                                    .foregroundStyle(Theme.textSecondary)
-                            }
-                        }
                     }
                     .padding(.horizontal, Theme.scaled(12))
                     .padding(.vertical, Theme.scaled(6))
                 }
             }
+            if composer.loading > 0 { waiting }
             if let notice = composer.notice {
                 Text(notice)
                     .font(.system(size: Theme.scaled(12)))
@@ -32,6 +25,29 @@ struct ClipChips: View {
                     .padding(.bottom, Theme.scaled(6))
             }
         }
+    }
+
+    /// Its own line, so that the × is in sight however many chips there are.
+    private var waiting: some View {
+        HStack(spacing: Theme.scaled(8)) {
+            ProgressView()
+                .dynamicTypeSize(.large)    // else the spinner grows with the system's text size and pushes the line out
+            Text("Беру из Фото, осталось \(composer.loading)")
+                .font(.system(size: Theme.scaled(12)))
+                .foregroundStyle(Theme.textSecondary)
+            Button {
+                composer.stopLoading()
+                Theme.hapticSend()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: Theme.scaled(18)))
+                    .foregroundStyle(.white, .black.opacity(0.5))
+                    .frame(width: Theme.minTapSize, height: Theme.minTapSize)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Не ждать")
+        }
+        .padding(.horizontal, Theme.scaled(12))
     }
 
     private func chip(_ clip: ClipDraft) -> some View {

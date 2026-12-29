@@ -20,6 +20,12 @@ final class ClipComposer {
     private(set) var notice: String?
     @ObservationIgnored private let files: FormFiles
     @ObservationIgnored private var round = 0
+    /// What the notice counts. Picks that overlap add up in it.
+    @ObservationIgnored private var leftOut = LeftOut()
+
+    private struct LeftOut {
+        var noTime = 0, unread = 0, badLength = 0, noRoom = 0, photos = 0
+    }
 
     init(files: FormFiles = .standard) { self.files = files }
 
@@ -32,8 +38,15 @@ final class ClipComposer {
     /// Takes the clips one after another. Each source puts a copy into the drafts folder and gives its place.
     func take(_ sources: [() async throws -> URL], photosLeftOut: Int = 0) async {
         let mine = round
-        var noTime = 0, unread = 0, badLength = 0, noRoom = 0
-        notice = nil
+        // A pick of clips made when nothing is on the way starts the count anew; one of photos alone does not.
+        if loading == 0 && !sources.isEmpty {
+            leftOut = LeftOut()
+            notice = nil
+        }
+        if photosLeftOut > 0 {
+            leftOut.photos += photosLeftOut
+            tell()
+        }
         loading += sources.count
         for source in sources {
             var facts: ClipConverter.Facts?
@@ -51,14 +64,20 @@ final class ClipComposer {
             }
             if let url { files.remove(url) }
             if let facts {
-                if facts.shotAt == nil { noTime += 1 }
-                else if !Self.lengths.contains(facts.duration) { badLength += 1 }
-                else if clips.count >= FormBatch.most { noRoom += 1 }
+                if facts.shotAt == nil { leftOut.noTime += 1 }
+                else if !Self.lengths.contains(facts.duration) { leftOut.badLength += 1 }
+                else if clips.count >= FormBatch.most { leftOut.noRoom += 1 }
+                else { continue }   // chosen already
             } else {
-                unread += 1
+                leftOut.unread += 1
             }
+            tell()
         }
-        notice = Self.notice(noTime: noTime, unread: unread, badLength: badLength, noRoom: noRoom, photosLeftOut: photosLeftOut)
+    }
+
+    private func tell() {
+        notice = Self.notice(noTime: leftOut.noTime, unread: leftOut.unread, badLength: leftOut.badLength,
+                             noRoom: leftOut.noRoom, photosLeftOut: leftOut.photos)
     }
 
     private func has(_ shotAt: Date, _ duration: Double) -> Bool {
@@ -68,6 +87,21 @@ final class ClipComposer {
     func remove(_ clip: ClipDraft) {
         clips.removeAll { $0.id == clip.id }
         files.remove(clip.url)
+        if clips.isEmpty && loading == 0 { forget() }
+    }
+
+    /// The owner does not wait for the rest. What has come stays; the late ones are dropped with their files.
+    func stopLoading() {
+        round += 1
+        loading = 0
+    }
+
+    /// A message went without clips: what was said about them is over.
+    func textSent() { forget() }
+
+    private func forget() {
+        leftOut = LeftOut()
+        notice = nil
     }
 
     /// The chat was left: clips still on the way are dropped too.
@@ -81,7 +115,7 @@ final class ClipComposer {
         round += 1
         clips = []
         loading = 0
-        notice = nil
+        forget()
     }
 
     func say(_ text: String) { notice = text }
