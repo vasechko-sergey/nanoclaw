@@ -1,4 +1,4 @@
-import Foundation
+import AVFoundation
 import UIKit
 
 /// Brings batches of clips to the host: makes the clips small one by one while the app is in front,
@@ -17,6 +17,7 @@ final class FormSender {
     private var work: Task<Void, Never>?
     private var inFront = false
     private var offline = false
+    private var interrupted = false     // the encoder was taken away: wait, do not try again at once
     private var observers: [NSObjectProtocol] = []
 
     init(store: ConversationStoreV2, files: FormFiles, uploads: FormUploads,
@@ -27,8 +28,14 @@ final class FormSender {
         self.uploads = uploads
         self.convert = convert
         self.token = token
-        for batch in (try? store.formBatches()) ?? [] where !batch.isDone { batches[batch.id] = batch }
-        files.sweep(keeping: Set(batches.keys))
+        do {
+            let rows = try store.formRows()
+            for batch in rows.compactMap(\.batch) where !batch.isDone { batches[batch.id] = batch }
+            files.sweep(keeping: Set(rows.filter { $0.batch?.isDone != true }.map(\.id)))
+        } catch {
+            // Not read is not empty: a sweep would take clips that are not sent.
+            Log.warn(.outbox, "form batches not read: \(error)")
+        }
         uploads.onReply = { [weak self] in self?.got($0, $1) }
     }
 
@@ -63,26 +70,38 @@ final class FormSender {
 
     // MARK: – From the chat
 
-    /// The drafts become one message and one batch. Throws when their files cannot be taken.
+    /// The drafts become one message and one batch. Throws when that cannot be done; the drafts then stay as they were.
     func send(_ drafts: [ClipDraft], text: String, at date: Date = Date()) throws {
+        // A name is used once: the host would take the clips of a second batch for ones it has.
+        let taken = Set(try store.formRows().map(\.id))
         var date = date
-        while batches[FormBatch.name(at: date)] != nil { date += 1 }
+        while batches[FormBatch.name(at: date)] != nil || taken.contains(FormBatch.name(at: date)) { date += 1 }
         let id = FormBatch.name(at: date)
-        let clips = try drafts.sorted { $0.shotAt < $1.shotAt }.enumerated().map { i, draft in
-            let file = "\(i + 1).\(draft.url.pathExtension)"
-            try files.take(draft.url, as: file, of: id)
-            return FormBatch.Clip(n: i + 1, shotAt: draft.shotAt, duration: draft.duration, file: file,
-                                  thumb: draft.thumb.map(ChatImageStore.shared.write))
+        var moved: [(file: String, draft: URL)] = []
+        do {
+            let clips = try drafts.sorted { $0.shotAt < $1.shotAt }.enumerated().map { i, draft in
+                let file = "\(i + 1).\(draft.url.pathExtension)"
+                try files.take(draft.url, as: file, of: id)
+                moved.append((file, draft.url))
+                return FormBatch.Clip(n: i + 1, shotAt: draft.shotAt, duration: draft.duration, file: file,
+                                      thumb: draft.thumb.map(ChatImageStore.shared.write))
+            }
+            var batch = FormBatch(id: id, text: FormBatch.cut(text), clips: clips)
+            batch.offline = offline
+            try store.insertFormBatch(batch, at: date)
+            batches[id] = batch
+        } catch {
+            for clip in moved { files.putBack(clip.file, of: id, to: clip.draft) }
+            files.removeBatch(id)
+            throw error
         }
-        var batch = FormBatch(id: id, text: FormBatch.cut(text), clips: clips)
-        batch.offline = offline
-        try store.insertFormBatch(batch, at: date)
-        batches[id] = batch
+        interrupted = false
         shrink()
     }
 
     func retry(_ id: String) {
         change(id) { $0.retry() }
+        interrupted = false
         send(id)
         shrink()
     }
@@ -91,6 +110,7 @@ final class FormSender {
 
     func cameToFront() {
         inFront = true
+        interrupted = false
         shrink()
     }
 
@@ -109,17 +129,20 @@ final class FormSender {
 
     private func shrink() {
         guard work == nil else { return }
-        guard inFront, let id = ids.first(where: { batches[$0]?.nextOriginal != nil }),
+        guard inFront, !interrupted, let id = ids.first(where: { batches[$0]?.nextOriginal != nil }),
               let clip = batches[id]?.nextOriginal else { return ScreenAwake.set(false, for: "clips") }
         ScreenAwake.set(true, for: "clips")
         let original = files.original(clip, of: id), small = files.small(clip.n, of: id)
         work = Task {
             do {
                 let made = try await convert(original, small)
-                change(id) { $0.shrunk(clip.n, sha256: made.sha256) }
-                files.remove(original)
+                // While the row does not say it is small, the original is what a restart starts from.
+                if change(id, { $0.shrunk(clip.n, sha256: made.sha256) }) { files.remove(original) }
             } catch {
-                if inFront && !Task.isCancelled {
+                if (error as? AVError)?.code == .operationInterrupted {
+                    // It may come just before the news that the app left the front. No failed attempt.
+                    interrupted = true
+                } else if inFront && !Task.isCancelled {
                     Log.warn(.outbox, "form \(id)/\(clip.n) not made small: \(error)")
                     change(id) { $0.notShrunk(clip.n) }
                 }
@@ -136,6 +159,7 @@ final class FormSender {
         guard let batch = batches[id], batch.mustOpen || !batch.toSend.isEmpty else { return }
         guard let token = token(), !token.isEmpty else {
             change(id) { _ = $0.halt(.token) }
+            uploads.cancel(batch: id)
             return
         }
         if batch.mustOpen, let request = FormRequest.open(token: token), let body = try? FormRequest.openBody(batch),
@@ -172,13 +196,19 @@ final class FormSender {
     private var ids: [String] { batches.keys.sorted() }
 
     /// The only place that changes a batch: memory, the row in the chat and, when nobody needs them any more, the files.
-    private func change(_ id: String, _ edit: (inout FormBatch) -> Void) {
-        guard var batch = batches[id] else { return }
+    /// True when the row now says so.
+    @discardableResult
+    private func change(_ id: String, _ edit: (inout FormBatch) -> Void) -> Bool {
+        guard var batch = batches[id] else { return false }
         edit(&batch)
-        guard batch != batches[id] else { return }
+        guard batch != batches[id] else { return false }
         batches[id] = batch
         let kept: Bool
-        do { kept = try store.saveFormBatch(batch) } catch {
+        var saved = false
+        do {
+            kept = try store.saveFormBatch(batch)
+            saved = kept
+        } catch {
             Log.warn(.outbox, "form \(id) not saved: \(error)")
             kept = true
         }
@@ -187,6 +217,7 @@ final class FormSender {
             batches[id] = nil
             files.removeBatch(id)
         }
+        return saved
     }
 }
 

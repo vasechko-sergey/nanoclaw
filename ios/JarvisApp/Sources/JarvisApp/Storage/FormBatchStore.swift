@@ -25,10 +25,20 @@ extension ConversationStoreV2 {
     }
 
     /// All stored batches, oldest first.
-    func formBatches() throws -> [FormBatch] {
-        try writer.read { db in
-            try String.fetchAll(db, sql: "SELECT form_batch_json FROM messages WHERE form_batch_json IS NOT NULL ORDER BY id")
-        }.compactMap(Self.formBatch)
+    func formBatches() throws -> [FormBatch] { try formRows().compactMap(\.batch) }
+
+    /// The rows that hold a batch, oldest first. `batch` is nil where this build cannot read it:
+    /// its name is taken and its files stay all the same.
+    func formRows() throws -> [(id: String, batch: FormBatch?)] {
+        let rows = try writer.read { db in
+            try Row.fetchAll(db, sql: "SELECT id, form_batch_json FROM messages WHERE form_batch_json IS NOT NULL ORDER BY id")
+        }
+        return rows.compactMap { row in
+            guard let id = FormBatch.id(ofRow: row["id"]) else { return nil }
+            let batch = Self.formBatch(row["form_batch_json"])
+            if batch == nil { Log.warn(.outbox, "form \(id): the row does not decode") }
+            return (id, batch)
+        }
     }
 
     static func formBatch(_ json: String) -> FormBatch? {
@@ -71,10 +81,15 @@ struct FormFiles {
         try FileManager.default.moveItem(at: draft, to: folder(batch).appendingPathComponent(file))
     }
 
+    /// Back to the drafts, where the composer still looks for it.
+    func putBack(_ file: String, of batch: String, to draft: URL) {
+        try? FileManager.default.moveItem(at: folder(batch).appendingPathComponent(file), to: draft)
+    }
+
     func remove(_ url: URL) { try? FileManager.default.removeItem(at: url) }
     func removeBatch(_ batch: String) { remove(folder(batch)) }
 
-    /// At the start of the app: the composer is empty, so are the drafts; of the batches only the unfinished keep their files.
+    /// At the start of the app: the composer is empty, so are the drafts; of the batches only those not known to be finished keep their files.
     func sweep(keeping batches: Set<String>) {
         for url in (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         where !batches.contains(url.lastPathComponent) { remove(url) }

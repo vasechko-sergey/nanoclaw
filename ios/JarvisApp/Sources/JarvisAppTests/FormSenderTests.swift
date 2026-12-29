@@ -1,3 +1,4 @@
+import AVFoundation
 import GRDB
 import XCTest
 @testable import Jarvis
@@ -28,15 +29,16 @@ final class FormSenderTests: XCTestCase {
     private var root: URL!
     private var store: ConversationStoreV2!
     private var uploads: Uploads!
+    private var db: DatabaseQueue!
     private var files: FormFiles!
     private var date: Date!
 
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         ChatImageStore.shared = ChatImageStore(baseURL: root.appendingPathComponent("thumbs"))
-        let dbq = try DatabaseQueue()
-        try Schema.migrate(dbq)
-        store = ConversationStoreV2(writer: dbq)
+        db = try DatabaseQueue()
+        try Schema.migrate(db)
+        store = ConversationStoreV2(writer: db)
         uploads = Uploads()
         files = FormFiles(root: root.appendingPathComponent("clips"))
         let f = DateFormatter()
@@ -234,6 +236,170 @@ final class FormSenderTests: XCTestCase {
         XCTAssertEqual(batch?.line.text, "Нет сети. Отправлено 0 из 1, продолжу, когда появится")
         sender.network(up: true)
         XCTAssertEqual(batch?.line.text, "Отправляю: 0 из 1. Экран можно погасить")
+    }
+
+    // MARK: after the review
+
+    private func sql(_ text: String) throws { try db.write { try $0.execute(sql: text) } }
+    private let small = ClipConverter.Small(sha256: "s", bytes: 5)
+
+    func test_storeThatCannotBeRead_losesNoFiles() throws {
+        try makeSender().send(drafts(1), text: "", at: date)
+        try sql("ALTER TABLE messages RENAME TO elsewhere")
+        _ = makeSender()
+        XCTAssertTrue(path("1.mov"))
+    }
+
+    func test_rowThatDoesNotDecode_keepsItsFiles() throws {
+        try makeSender().send(drafts(1), text: "", at: date)
+        try sql("UPDATE messages SET form_batch_json='{}'")
+        _ = makeSender()
+        XCTAssertTrue(path("1.mov"))
+    }
+
+    func test_start_sweepsWhatNoBatchNeeds() throws {
+        let stray = root.appendingPathComponent("clips/2020-01-01-000000")
+        try FileManager.default.createDirectory(at: stray, withIntermediateDirectories: true)
+        _ = makeSender()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stray.path))
+    }
+
+    func test_nameOfAFinishedBatch_isNotTakenAgain() async throws {
+        let sender = makeSender()
+        sender.cameToFront()
+        try sender.send(drafts(1), text: "", at: date)
+        await until("handed over") { self.uploads.started.count == 2 }
+        uploads.onReply?("\(id)/open", .ok(have: []))
+        uploads.onReply?("\(id)/1", .ok(have: [1]))
+        try sender.send(drafts(1), text: "", at: date)
+        XCTAssertEqual(try store.formBatches().map(\.id), [id, "2026-01-02-030406"])
+    }
+
+    func test_sendThatFails_leavesTheClipsWhereTheyWere() throws {
+        let sender = makeSender()
+        let chosen = try drafts(2)
+        func there(_ draft: ClipDraft) -> Bool { FileManager.default.fileExists(atPath: draft.url.path) }
+        try sql("CREATE TRIGGER full BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'full'); END")
+        XCTAssertThrowsError(try sender.send(chosen, text: "", at: date))
+        XCTAssertEqual(chosen.map(there), [true, true])
+        XCTAssertFalse(path(""))
+        try sql("DROP TRIGGER full")
+        try sender.send(chosen, text: "", at: date)         // pressing send again works
+        XCTAssertTrue(path("2.mov"))
+
+        let more = try drafts(2)
+        try FileManager.default.removeItem(at: more[0].url)     // the second in the order of filming
+        XCTAssertThrowsError(try sender.send(more, text: "", at: date))
+        XCTAssertTrue(there(more[1]))
+    }
+
+    func test_originalStays_whileTheRowSaysSo() async throws {
+        let db = db!, small = small
+        let sender = makeSender { _, target in
+            try Data("small".utf8).write(to: target)
+            try await db.write { try $0.execute(sql: "CREATE TRIGGER full BEFORE UPDATE ON messages BEGIN SELECT RAISE(ABORT, 'full'); END") }
+            return small
+        }
+        sender.cameToFront()
+        try sender.send(drafts(1), text: "", at: date)
+        await until("handed over") { self.uploads.started.count == 2 }
+        XCTAssertTrue(path("1.mov"))
+    }
+
+    func test_encoderTakenAway_isNoFailedAttempt_andDoesNotSpin() async throws {
+        var calls = 0
+        let small = small
+        let sender = makeSender { _, target in
+            calls += 1
+            if calls <= 2 { throw AVError(.operationInterrupted) }
+            try Data("small".utf8).write(to: target)
+            return small
+        }
+        sender.cameToFront()
+        try sender.send(drafts(1), text: "", at: date)
+        await until("tried") { calls == 1 }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(calls, 1, "waits for the next return to the front")
+        XCTAssertEqual(batch?.clips[0].tries, 0)
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        sender.cameToFront()
+        await until("tried again") { calls == 2 }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(batch?.clips[0].state, .original)
+        try sender.send(drafts(1), text: "", at: date)      // the owner does something: go on
+        await until("handed over") { self.uploads.started.count == 4 }
+    }
+
+    func test_noTokenAtALaterAttempt_cancelsWhatIsUnderWay() async throws {
+        for gone in [nil, ""] as [String?] {
+            uploads = Uploads()
+            var secret: String? = "t"
+            let small = small
+            let sender = FormSender(store: store, files: files, uploads: uploads, convert: { _, target in
+                try Data("small".utf8).write(to: target)
+                return small
+            }, token: { secret })
+            sender.cameToFront()
+            let batches = try store.formBatches().count
+            try sender.send(drafts(1), text: "", at: date)
+            await until("handed over") { self.uploads.started.count >= 2 }
+            let name = try store.formBatches()[batches].id
+            secret = gone
+            uploads.onReply?("\(name)/1", .status(502))
+            XCTAssertEqual(uploads.cancelled, [name])
+            XCTAssertEqual(try store.formBatches()[batches].problem, .token)
+            XCTAssertTrue(try store.deleteMessage(id: "form-\(name)"))
+        }
+    }
+
+    func test_retry_makesSmallWhatNeverGotSmall() async throws {
+        var calls = 0
+        let small = small
+        let sender = makeSender { _, target in
+            calls += 1
+            if calls <= 2 { throw Broken() }
+            try Data("small".utf8).write(to: target)
+            return small
+        }
+        sender.cameToFront()
+        try sender.send(drafts(1), text: "", at: date)
+        await until("given up") { self.batch?.clips[0].state == .failed }
+        sender.retry(id)
+        await until("handed over") { self.uploads.started.count == 2 }
+    }
+
+    func test_restart_asksOnlyAboutOpenedBatches() async throws {
+        let first = makeSender()
+        first.cameToFront()
+        try first.send(drafts(1), text: "", at: date)
+        await until("handed over") { self.uploads.started.count == 2 }
+        uploads = Uploads()
+        await makeSender().resume()
+        XCTAssertEqual(uploads.asked, 0)
+        XCTAssertEqual(uploads.names, ["\(id)/open", "\(id)/1"])
+    }
+
+    func test_follow_takesTheNewsOfTheAppAndTheNetwork() async throws {
+        var calls = 0
+        let small = small
+        let sender = makeSender { _, target in
+            calls += 1
+            if calls == 1 { try await Task.sleep(for: .seconds(60)) }
+            try Data("small".utf8).write(to: target)
+            return small
+        }
+        sender.follow()
+        try sender.send(drafts(1), text: "", at: date)
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        await until("started") { calls == 1 }
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        await until("stopped") { !UIApplication.shared.isIdleTimerDisabled }
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        await until("handed over") { self.uploads.started.count == 2 }
+        sender.network(up: false)
+        NotificationCenter.default.post(name: ConnectivityMonitor.changed, object: nil)     // the simulator is online
+        await until("online again") { self.batch?.line.text.hasPrefix("Отправляю") == true }
     }
 
     func test_screen_staysOnWhileAnybodyNeedsIt() {
