@@ -32,6 +32,8 @@ enum AttachmentLimit {
 @Observable @MainActor
 final class FileIntake {
     private(set) var notice: String?
+    /// Grows with every file or photo taken or refused. The home screen opens the chat when it does.
+    private(set) var arrivals = 0
     @ObservationIgnored private var refused: [AttachmentLimit.Refused] = []
 
     /// Adds the draft if the message has room for it.
@@ -40,6 +42,7 @@ final class FileIntake {
             return refuse(draft.name, draft.size, videoHint: videoHint)
         }
         drafts.append(draft)
+        arrivals += 1
     }
 
     /// The files of «Документ». One that has no room is not read into memory.
@@ -68,6 +71,7 @@ final class FileIntake {
         let type = UTType(filenameExtension: (name as NSString).pathExtension)
         refused.append(.init(name: name, bytes: bytes, isVideo: type?.conforms(to: .movie) == true))
         notice = AttachmentLimit.notice(refused, videoHint: videoHint)
+        arrivals += 1
     }
 
     private static func size(of drafts: [DraftAttachment]) -> Int { drafts.reduce(0) { $0 + $1.size } }

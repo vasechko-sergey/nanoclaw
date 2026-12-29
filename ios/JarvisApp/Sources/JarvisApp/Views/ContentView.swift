@@ -9,6 +9,8 @@ struct ContentView: View {
     @State private var showSetupOnSplash = false
     @State private var pendingMessage: String? = nil
     @State private var autoStartVoice = false
+    @State private var drafts: [DraftAttachment] = []
+    @State private var intake = FileIntake()
 
     enum AppPhase {
         case splash, home, chat
@@ -17,7 +19,7 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             // Chat — always mounted, opacity-driven
-            ChatView(coordinator: coordinator, onGoHome: goHome, autoStartVoice: $autoStartVoice,
+            ChatView(coordinator: coordinator, drafts: $drafts, intake: intake, onGoHome: goHome, autoStartVoice: $autoStartVoice,
                      isChatVisible: appPhase == .chat)
                 .opacity(appPhase == .chat ? 1 : 0)
                 .allowsHitTesting(appPhase == .chat)
@@ -26,6 +28,8 @@ struct ContentView: View {
             if appPhase == .home {
                 OrbHomeView(
                     coordinator: coordinator,
+                    drafts: $drafts,
+                    intake: intake,
                     onStartChat: { message in
                         if let msg = message {
                             coordinator.sendMessage(msg, agentId: active.active.rawValue)

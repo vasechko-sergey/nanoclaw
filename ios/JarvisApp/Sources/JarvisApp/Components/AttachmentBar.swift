@@ -14,8 +14,10 @@ struct AttachmentPickers: ViewModifier {
     @Binding var showDoc: Bool
     /// Set in the chat with Payne only: there the picker offers videos too.
     var clips: ClipComposer? = nil
-    /// Says what was too big to take. Nil where nothing shows it (the home screen).
+    /// Says what was too big to take.
     var intake: FileIntake? = nil
+    /// A refused video is told the way that works. Set for the home screen with Payne, which has no `clips`.
+    var videoHint = false
 
     static let mostPhotos = 5
 
@@ -89,12 +91,12 @@ struct AttachmentPickers: ViewModifier {
     private func handleDocs(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result, !urls.isEmpty else { return }
         intake?.clear()
-        (intake ?? FileIntake()).add(files: urls, to: &drafts, videoHint: clips != nil)
+        (intake ?? FileIntake()).add(files: urls, to: &drafts, videoHint: videoHint || clips != nil)
         Theme.hapticSend()
     }
 
     private func take(_ draft: DraftAttachment) {
-        (intake ?? FileIntake()).add(draft, to: &drafts, videoHint: clips != nil)
+        (intake ?? FileIntake()).add(draft, to: &drafts, videoHint: videoHint || clips != nil)
     }
 }
 
@@ -104,9 +106,10 @@ extension View {
                            showCamera: Binding<Bool>,
                            showDoc: Binding<Bool>,
                            clips: ClipComposer? = nil,
-                           intake: FileIntake? = nil) -> some View {
+                           intake: FileIntake? = nil,
+                           videoHint: Bool = false) -> some View {
         modifier(AttachmentPickers(drafts: drafts, showPhotos: showPhotos, showCamera: showCamera, showDoc: showDoc,
-                                   clips: clips, intake: intake))
+                                   clips: clips, intake: intake, videoHint: videoHint))
     }
 }
 

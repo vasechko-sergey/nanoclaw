@@ -6,6 +6,9 @@ struct OrbHomeView: View {
     @Environment(AppSettings.self) var settings
     @Environment(ActiveAgentState.self) private var active
     var coordinator: AppCoordinator
+    /// The message being written and what was refused: the chat's own, held by ContentView.
+    @Binding var drafts: [DraftAttachment]
+    var intake: FileIntake
 
     var onStartChat: (String?) -> Void   // nil = open empty chat, String = send immediately
     var onStartVoiceChat: () -> Void    // open chat + auto-start voice recording
@@ -26,7 +29,6 @@ struct OrbHomeView: View {
     @State private var showPhotos = false
     @State private var showCamera = false
     @State private var showDoc = false
-    @State private var drafts: [DraftAttachment] = []
 
     private var hasActiveChat: Bool {
         !coordinator.ws.messages.isEmpty
@@ -213,13 +215,11 @@ struct OrbHomeView: View {
         }
         .simultaneousGesture(rightEdgeSwipeGesture)
         .simultaneousGesture(leftEdgeSwipeGesture)
-        .attachmentPickers(drafts: $drafts, showPhotos: $showPhotos, showCamera: $showCamera, showDoc: $showDoc)
-        .onChange(of: drafts) {
-            if !drafts.isEmpty {
-                // Attachment picked — go to chat with it
-                onStartChat(nil)
-            }
-        }
+        .attachmentPickers(drafts: $drafts, showPhotos: $showPhotos, showCamera: $showCamera, showDoc: $showDoc,
+                           intake: intake, videoHint: active.active == .payne)
+        // Something was chosen (or refused): the chat shows it. Files that already wait there, and their
+        // removal, open nothing.
+        .onChange(of: intake.arrivals) { onStartChat(nil) }
         .onAppear {
             stateService.refresh()
             openSummaryBoardIfRequested()

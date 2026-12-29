@@ -23,6 +23,9 @@ struct ChatView: View {
     @Environment(AppSettings.self) var settings
     @Environment(ActiveAgentState.self) private var active
     var coordinator: AppCoordinator
+    /// Held by ContentView: the home screen's pickers write here too.
+    @Binding var drafts: [DraftAttachment]
+    var intake: FileIntake
     var onGoHome: (() -> Void)? = nil
     @Binding var autoStartVoice: Bool
     /// True only while the chat is the visible phase (opacity 1 in ContentView).
@@ -33,9 +36,7 @@ struct ChatView: View {
 
     @State private var inputText       = ""
     @State private var inputViaVoice   = false
-    @State private var drafts: [DraftAttachment] = []
     @State private var clips = ClipComposer()
-    @State private var intake = FileIntake()
     @State private var fullScreenImage: FullScreenImagePresentation? = nil
     @State private var isScrolledUp = false
     @State private var scrollToBottomToken = 0
