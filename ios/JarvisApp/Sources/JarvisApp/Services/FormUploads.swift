@@ -120,7 +120,7 @@ final class FormSession: NSObject, FormUploads, URLSessionDataDelegate {
         // if news arrive, their end answers; if none do, that end was the one.
         Task {
             try? await Task.sleep(for: grace)
-            if drained { answerSystem() }
+            if drained, !whenDrained.isEmpty { answerSystem() }
         }
     }
 

@@ -29,8 +29,8 @@ final class ClipComposer {
 
     init(files: FormFiles = .standard) { self.files = files }
 
-    /// The host takes no clip longer than an hour, and one under half a second is no set.
-    private static let lengths = 0.5...3600.0
+    /// The host takes no clip longer than five minutes, and one under half a second is no set.
+    private static let lengths = 0.5...300.0
 
     var isEmpty: Bool { clips.isEmpty && loading == 0 && notice == nil }
     var ready: Bool { !clips.isEmpty && loading == 0 }
@@ -44,7 +44,7 @@ final class ClipComposer {
             notice = nil
         }
         if photosLeftOut > 0 {
-            leftOut.photos += photosLeftOut
+            leftOut.photos = photosLeftOut + (loading > 0 ? leftOut.photos : 0)
             tell()
         }
         loading += sources.count
@@ -124,7 +124,7 @@ final class ClipComposer {
         var said: [String] = []
         if noTime > 0 { said.append("Без времени съёмки: \(noTime). По нему ролик находит свой подход, нужен оригинал из камеры.") }
         if unread > 0 { said.append("Не удалось взять из Фото: \(unread). Если видео в iCloud, нужна сеть.") }
-        if badLength > 0 { said.append("Слишком короткое или длиннее часа: \(badLength).") }
+        if badLength > 0 { said.append("Слишком короткое или длиннее пяти минут: \(badLength).") }
         if noRoom > 0 { said.append("За раз можно \(FormBatch.most) видео, лишних: \(noRoom).") }
         if photosLeftOut > 0 { said.append("За раз можно \(AttachmentPickers.mostPhotos) фото, лишних: \(photosLeftOut).") }
         return said.isEmpty ? nil : said.joined(separator: "\n")

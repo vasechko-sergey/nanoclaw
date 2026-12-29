@@ -135,6 +135,22 @@ final class FormUploadsTests: XCTestCase {
         XCTAssertEqual(done, 1)
     }
 
+    /// The grace of a wake-up that was answered meanwhile must not eat the end that came after it.
+    func test_session_theGraceOfAnAnsweredWakeUp_leavesTheNextEndAlone() async throws {
+        let session = FormSession(HostStub.configuration, grace: .milliseconds(50))
+        let newsEnd = { session.urlSessionDidFinishEvents(forBackgroundURLSession: .shared) }
+        var first = 0, second = 0
+        newsEnd()                                   // an old end
+        session.woken { first += 1 }                // its grace starts
+        newsEnd()                                   // answers it
+        XCTAssertEqual(first, 1)
+        newsEnd()                                   // the news of the next wake-up, before its handler
+        try await Task.sleep(for: .milliseconds(200))
+        session.woken { second += 1 }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(second, 1)
+    }
+
     func test_session_saysWhatEndedBadly_butNotWhatWeCancelled() {
         let session = FormSession(HostStub.configuration)
         var replies: [FormBatch.Reply] = []

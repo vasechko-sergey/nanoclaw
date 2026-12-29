@@ -61,10 +61,10 @@ final class ClipComposerTests: XCTestCase {
                 return url
             }
         }
-        await composer.take([long(0.2, at: 1), long(3601, fps: 1, at: 2), long(0.5, at: 3), long(3600, fps: 1, at: 4)])
-        XCTAssertEqual(composer.clips.map(\.duration), [0.5, 3600])
+        await composer.take([long(0.2, at: 1), long(301, fps: 1, at: 2), long(0.5, at: 3), long(300, fps: 1, at: 4)])
+        XCTAssertEqual(composer.clips.map(\.duration), [0.5, 300])
         XCTAssertEqual(draftFiles, 2, "what was left out leaves no file")
-        XCTAssertEqual(composer.notice, "Слишком короткое или длиннее часа: 2.")
+        XCTAssertEqual(composer.notice, "Слишком короткое или длиннее пяти минут: 2.")
     }
 
     func test_clear_dropsClipsThatAreStillOnTheWay() async {
@@ -211,6 +211,13 @@ final class ClipComposerTests: XCTestCase {
         await composer.take([source(shotAt: nil)])
         XCTAssertEqual(composer.notice?.hasPrefix(noTime + "1."), true, "\(composer.notice ?? "nil")")
         XCTAssertEqual(composer.notice?.contains("фото"), false)
+    }
+
+    func test_notice_countsThePhotosOfOnePick_notOfAllPicksSoFar() async {
+        let composer = ClipComposer(files: files)
+        await composer.take([], photosLeftOut: 3)
+        await composer.take([], photosLeftOut: 3)
+        XCTAssertEqual(composer.notice, "За раз можно 5 фото, лишних: 3.")
     }
 
     func test_notice_goesWithTheLastChip() async {
