@@ -1,7 +1,7 @@
 /** What the host itself says about a batch of clips: two lines to its owner, one message to the trainer. */
 
-/** On the server a clip takes 11 to 13 minutes: the counting gives way to everything else there. */
-const MINUTES_PER_CLIP = 12;
+/** On the server a minute of film takes up to 12 minutes: the counting gives way to everything else there. */
+const MINUTES_PER_FILM_MINUTE = 12;
 
 function plural(n: number, one: string, few: string, many: string): string {
   const d = n % 10;
@@ -19,10 +19,10 @@ export function roughly(minutes: number): string {
   return `${hours} ${plural(hours, 'час', 'часа', 'часов')}`;
 }
 
-/** `waiting`: all clips in the queue, those of other batches too. */
-export function acceptedLine(clips: number, waiting: number): string {
+/** `seconds`: the film of all clips in the queue, those of other batches too. */
+export function acceptedLine(clips: number, seconds: number): string {
   const count = `${clips} ${plural(clips, 'ролик', 'ролика', 'роликов')}`;
-  return `Принял ${count}. Разбор будет примерно через ${roughly(waiting * MINUTES_PER_CLIP)}, пришлю сюда.`;
+  return `Принял ${count}. Разбор будет примерно через ${roughly(Math.ceil(seconds / 60) * MINUTES_PER_FILM_MINUTE)}, пришлю сюда.`;
 }
 
 export const STUCK_LINE =

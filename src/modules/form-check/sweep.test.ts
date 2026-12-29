@@ -89,6 +89,14 @@ describe('a batch that goes well', () => {
     ]);
   });
 
+  it('guesses the time by the length of the film that waits', async () => {
+    open(A, 1);
+    arrive(A, 1, T0);
+    fs.writeFileSync(path.join(clipDir('p1', A, 1), 'meta.json'), '{"duration":290}');
+    await sweep(T0);
+    expect(out).toEqual([`form-accepted-${A} | Принял 1 ролик. Разбор будет примерно через час, пришлю сюда.`]);
+  });
+
   it('counts the clips of other batches into the time', async () => {
     open(A, 1);
     arrive(A, 1, T0);

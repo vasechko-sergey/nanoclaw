@@ -15,6 +15,8 @@ import { userMemoryRoot } from '../../user-memory.js';
 
 export const TRAINER = 'payne';
 export const MAX_CLIPS = 15;
+/** A clip is five minutes at most: longer ones would cost the shared machine hours and its disk. */
+export const MAX_SECONDS = 300;
 const QUEUE_DIR = path.join(DATA_DIR, 'form-queue');
 const MAX_JSON_BYTES = 64 * 1024;
 
@@ -159,6 +161,14 @@ export function queuedDirs(): string[] {
 /** When a clip was last put into the queue, by the host or by hand, ms; 0 when the queue is empty. */
 export function lastQueued(): number {
   return Math.max(0, ...queueFiles().map(mtime));
+}
+
+/** How much film lies in these clip folders, seconds, by meta.json; a minute for a clip that does not say. */
+export function filmSeconds(dirs: string[]): number {
+  return dirs.reduce((sum, d) => {
+    const { duration } = readJson(path.join(d, 'meta.json'));
+    return sum + (typeof duration === 'number' && duration > 0 ? Math.min(duration, MAX_SECONDS) : 60);
+  }, 0);
 }
 
 /** When the last clip of the batch came in, ms; 0 when none is left on disk. */

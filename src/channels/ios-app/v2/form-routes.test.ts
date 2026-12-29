@@ -213,6 +213,7 @@ describe('POST /ios/form/clip', () => {
       { shot_at: 'yesterday' },
       { shot_at: '2026-13-45T03:03:31Z' },
       { duration: '0' },
+      { duration: '300.1' },
       { duration: 'NaN' },
       { sha256: 'abc' },
     ];
@@ -220,6 +221,11 @@ describe('POST /ios/form/clip', () => {
       expect(await send('tok-p1', bad)).toEqual({ status: 400, json: { error: 'bad_request' } });
     }
     expect(files()).toEqual([]);
+  });
+
+  it('takes a clip of five minutes', async () => {
+    await open();
+    expect((await send('tok-p1', { duration: '300' })).status).toBe(200);
   });
 
   it('422 when the checksum differs, and the next try goes through', async () => {

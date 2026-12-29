@@ -12,7 +12,7 @@
  */
 import { log } from '../../log.js';
 import { noteTold, unfinishedBatches, type FormBatch } from './batches.js';
-import { clipDir, clipsOf, lastMove, lastQueued, lastUpload, queuedDirs, requeueClip } from './clips.js';
+import { clipDir, clipsOf, filmSeconds, lastMove, lastQueued, lastUpload, queuedDirs, requeueClip } from './clips.js';
 import { sendLine, tellTrainer } from './trainer.js';
 import { acceptedLine, readyMessage, STUCK_LINE } from './words.js';
 
@@ -63,7 +63,7 @@ async function sweepBatch(b: FormBatch, chat: FormChat, now: number): Promise<vo
   if (uncounted.length > 0) {
     const queue = queuedDirs();
     if (allHere && !b.accepted) {
-      const sent = await chat.sendLine(b, `form-accepted-${batch}`, acceptedLine(b.of_count, queue.length));
+      const sent = await chat.sendLine(b, `form-accepted-${batch}`, acceptedLine(b.of_count, filmSeconds(queue)));
       if (sent) noteTold(b, { accepted: 1 });
     }
     // The service takes the oldest clip first: while it works on another batch, this one is waiting, not stuck.

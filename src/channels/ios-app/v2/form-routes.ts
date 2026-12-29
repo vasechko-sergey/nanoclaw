@@ -12,12 +12,11 @@
 import type http from 'node:http';
 
 import { getBatch, openBatch, type FormBatch } from '../../../modules/form-check/batches.js';
-import { batchName, clipNumber, clipsOf, MAX_CLIPS } from '../../../modules/form-check/clips.js';
+import { batchName, clipNumber, clipsOf, MAX_CLIPS, MAX_SECONDS } from '../../../modules/form-check/clips.js';
 import { receiveClip } from '../../../modules/form-check/receive.js';
 import { answerJson, readBody } from './http-body.js';
 
 const MAX_TEXT_CHARS = 4000;
-const MAX_SECONDS = 3600;
 
 const STATUS = {
   bad_request: 400,

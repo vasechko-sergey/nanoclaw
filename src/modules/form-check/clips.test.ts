@@ -16,6 +16,7 @@ import {
   clipDir,
   clipNumber,
   clipsOf,
+  filmSeconds,
   hasClip,
   lastMove,
   lastQueued,
@@ -132,6 +133,17 @@ describe('clips on disk', () => {
     fs.symlinkSync(moved, link);
     expect(hasClip('p1', BATCH, 1)).toBe(false);
     expect(clipsOf('p1', BATCH)).toEqual([]);
+  });
+
+  it('adds up the film in the folders, a minute for a clip that does not say', () => {
+    const meta = (n: number, text: string): string => {
+      const d = put(n);
+      fs.writeFileSync(path.join(d, 'meta.json'), text);
+      return d;
+    };
+    const dirs = [meta(1, '{"duration":31.7}'), meta(2, '{"duration":100000}'), meta(3, '{"duration":"9"}'), put(4)];
+    expect(filmSeconds(dirs)).toBeCloseTo(31.7 + 300 + 60 + 60);
+    expect(filmSeconds([])).toBe(0);
   });
 
   it('finds the last upload and the last sign of life', () => {
