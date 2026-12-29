@@ -139,7 +139,8 @@ final class FormSender {
                 // While the row does not say it is small, the original is what a restart starts from.
                 if change(id, { $0.shrunk(clip.n, sha256: made.sha256) }) { files.remove(original) }
             } catch {
-                if (error as? AVError)?.code == .operationInterrupted {
+                // A cancelled attempt may report late, after the return to the front; it must not stop the new one.
+                if !Task.isCancelled, (error as? AVError)?.code == .operationInterrupted {
                     // It may come just before the news that the app left the front. No failed attempt.
                     interrupted = true
                 } else if inFront && !Task.isCancelled {

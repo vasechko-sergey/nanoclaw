@@ -96,12 +96,15 @@ final class FormUploadsTests: XCTestCase {
         return task
     }
 
-    func test_session_answersTheSystemOnce_inEitherOrder() {
-        let session = FormSession(HostStub.configuration)
+    func test_session_answersTheSystemOnce_inEitherOrder() async throws {
+        let session = FormSession(HostStub.configuration, grace: .milliseconds(50))
         let newsEnd = { session.urlSessionDidFinishEvents(forBackgroundURLSession: .shared) }
         var early = 0, late = 0, next = 0
         newsEnd()                                   // the news end before the app hands over
         session.woken { early += 1 }
+        // Not at once: the news seen to end may be older than what the system woke the app for.
+        XCTAssertEqual(early, 0)
+        try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(early, 1)
         session.woken { late += 1 }
         session.woken { late += 1 }
@@ -115,6 +118,21 @@ final class FormUploadsTests: XCTestCase {
         XCTAssertEqual(next, 0)
         newsEnd()
         XCTAssertEqual(next, 1)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual([early, late, next], [1, 2, 1], "nobody twice")
+    }
+
+    func test_session_newsAfterAnOldEnd_areAwaited() async throws {
+        let session = FormSession(HostStub.configuration, grace: .milliseconds(50))
+        let newsEnd = { session.urlSessionDidFinishEvents(forBackgroundURLSession: .shared) }
+        var done = 0
+        newsEnd()                                   // of an ordinary start, nobody waited
+        session.woken { done += 1 }                 // hours later
+        session.urlSession(session.session, task: task(of: session, name: "b/1"), didCompleteWithError: nil)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(done, 0, "their end is still to come")
+        newsEnd()
+        XCTAssertEqual(done, 1)
     }
 
     func test_session_saysWhatEndedBadly_butNotWhatWeCancelled() {

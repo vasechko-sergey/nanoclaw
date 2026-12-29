@@ -69,6 +69,7 @@ final class FormSession: NSObject, FormUploads, URLSessionDataDelegate {
     var onReply: ((String, FormBatch.Reply) -> Void)?
     private var whenDrained: [() -> Void] = []
     private var drained = false     // the news ended and nobody was waiting yet
+    private let grace: Duration     // how long such an end is taken for the one still to come
     private var bodies: [Int: Data] = [:]
     private(set) var session: URLSession!    // read by tests
 
@@ -82,7 +83,8 @@ final class FormSession: NSObject, FormUploads, URLSessionDataDelegate {
         return c
     }
 
-    init(_ configuration: URLSessionConfiguration = FormSession.background) {
+    init(_ configuration: URLSessionConfiguration = FormSession.background, grace: Duration = .seconds(2)) {
+        self.grace = grace
         super.init()
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
     }
@@ -112,9 +114,21 @@ final class FormSession: NSObject, FormUploads, URLSessionDataDelegate {
 
     /// The system woke the app for this session; `done` is called when all its news are handled.
     func woken(done: @escaping () -> Void) {
-        guard drained else { return whenDrained.append(done) }
+        whenDrained.append(done)
+        guard drained else { return }
+        // The end already seen may be of older news than those the app is woken for. Wait a moment:
+        // if news arrive, their end answers; if none do, that end was the one.
+        Task {
+            try? await Task.sleep(for: grace)
+            if drained { answerSystem() }
+        }
+    }
+
+    private func answerSystem() {
+        let waiting = whenDrained
+        whenDrained = []
         drained = false
-        done()
+        for done in waiting { done() }
     }
 
     // The delegate queue is the main one, see `init`.
@@ -143,10 +157,7 @@ final class FormSession: NSObject, FormUploads, URLSessionDataDelegate {
 
     nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         MainActor.assumeIsolated {
-            let waiting = whenDrained
-            whenDrained = []
-            drained = waiting.isEmpty
-            for done in waiting { done() }
+            if whenDrained.isEmpty { drained = true } else { answerSystem() }
         }
     }
 }

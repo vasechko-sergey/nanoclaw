@@ -331,6 +331,29 @@ final class FormSenderTests: XCTestCase {
         await until("handed over") { self.uploads.started.count == 4 }
     }
 
+    /// The app went to the back and came again before the old attempt said how it ended.
+    func test_interruptionReportedAfterTheAppIsBack_doesNotStopTheWork() async throws {
+        var calls = 0, release = false
+        let small = small
+        let sender = makeSender { _, target in
+            calls += 1
+            if calls == 1 {
+                while !release { await Task.yield() }
+                throw AVError(.operationInterrupted)
+            }
+            try Data("small".utf8).write(to: target)
+            return small
+        }
+        sender.cameToFront()
+        try sender.send(drafts(1), text: "", at: date)
+        await until("tried") { calls == 1 }
+        sender.wentToBack()
+        sender.cameToFront()
+        release = true
+        await until("tried again") { calls == 2 }
+        await until("handed over") { self.uploads.started.count == 2 }
+    }
+
     func test_noTokenAtALaterAttempt_cancelsWhatIsUnderWay() async throws {
         for gone in [nil, ""] as [String?] {
             uploads = Uploads()
