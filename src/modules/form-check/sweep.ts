@@ -12,7 +12,7 @@
  */
 import { log } from '../../log.js';
 import { noteTold, unfinishedBatches, type FormBatch } from './batches.js';
-import { clipDir, clipsOf, lastMove, lastQueued, lastUpload, queueClip, queuedDirs } from './clips.js';
+import { clipDir, clipsOf, lastMove, lastQueued, lastUpload, queuedDirs, requeueClip } from './clips.js';
 import { sendLine, tellTrainer } from './trainer.js';
 import { acceptedLine, readyMessage, STUCK_LINE } from './words.js';
 
@@ -56,7 +56,7 @@ async function sweepBatch(b: FormBatch, chat: FormChat, now: number): Promise<vo
   for (const c of uncounted) {
     if (c.state !== 'lost') continue;
     log.warn('Form clip was not in the queue, queued again', { batch, n: c.n });
-    queueClip(person, batch, c.n);
+    requeueClip(person, batch, c.n);
   }
   const allHere = clips.length === b.of_count;
 

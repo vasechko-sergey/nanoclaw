@@ -160,6 +160,17 @@ describe('what lies in the queue and cannot be read', () => {
     }
   });
 
+  it('takes a clip folder that is closed to the host for no clip, and goes on with the others', () => {
+    const closed = put(1);
+    put(2, { state: 'done' });
+    fs.chmodSync(closed, 0);
+    try {
+      expect(clipsOf('p1', BATCH)).toEqual([{ n: 2, state: 'done' }]);
+    } finally {
+      fs.chmodSync(closed, 0o700);
+    }
+  });
+
   it('passes over a queue file that says null', () => {
     queueClip('p1', BATCH, 1);
     fs.writeFileSync(path.join(QUEUE, 'odd.json'), 'null');

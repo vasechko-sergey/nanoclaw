@@ -238,6 +238,21 @@ describe('the counting stands still', () => {
     expect(out).toEqual([`form-stuck-${A} | ${STUCK_LINE}`]);
   });
 
+  it('is said although the service drops a queue file and the host queues the clip again', async () => {
+    for (const b of [A, B]) {
+      open(b, 1);
+      arrive(b, 1, T0);
+    }
+    const dropped = path.join(dir.data, 'form-queue', `p1-${A}-1.json`);
+    const stuck = (): string[] => out.filter((m) => m.startsWith('form-stuck'));
+    for (let m = 0; m <= 45; m++) {
+      await sweep(T0 + m * MIN);
+      fs.rmSync(dropped, { force: true });
+      if (m === 29) expect(stuck()).toEqual([]);
+    }
+    expect(stuck()).toEqual([`form-stuck-${A} | ${STUCK_LINE}`, `form-stuck-${B} | ${STUCK_LINE}`]);
+  });
+
   it('says it again later when the line did not go out', async () => {
     open(A, 2);
     arrive(A, 1, T0);

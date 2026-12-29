@@ -96,8 +96,13 @@ export function realClipDir(person: string, batch: string, n: number, make = fal
 /** The service deletes the video after 30 days and keeps status.json: the clip has arrived all the same. */
 export function hasClip(person: string, batch: string, n: number): boolean {
   const dir = realClipDir(person, batch, n);
-  const isFile = (name: string): boolean =>
-    fs.lstatSync(path.join(dir!, name), { throwIfNoEntry: false })?.isFile() ?? false;
+  const isFile = (name: string): boolean => {
+    try {
+      return fs.lstatSync(path.join(dir!, name)).isFile();
+    } catch {
+      return false; // not there, or a folder closed to the host: that costs this clip, not the batch
+    }
+  };
   return dir !== null && (isFile('clip.mp4') || isFile('status.json'));
 }
 
@@ -118,11 +123,22 @@ function stateOf(person: string, batch: string, n: number): ClipState {
 }
 
 /** Hands a clip to the service. Its queue file has one name, so a clip is never in the queue twice. */
-export function queueClip(person: string, batch: string, n: number): void {
+export function queueClip(person: string, batch: string, n: number, since?: number): void {
   fs.mkdirSync(QUEUE_DIR, { recursive: true });
   const file = queueFile(person, batch, n);
   fs.writeFileSync(`${file}.tmp`, JSON.stringify({ clip_dir: clipDir(person, batch, n) }));
+  if (since !== undefined) fs.utimesSync(`${file}.tmp`, since / 1000, since / 1000);
   fs.renameSync(`${file}.tmp`, file); // the service drops a queue file it cannot read
+}
+
+/**
+ * The host's own second try for a clip that lost its queue file. It keeps the
+ * time of the clip, and with it its place in the service's order. It is no sign
+ * of life: a service that drops the file each time would hide for good that
+ * nothing is counted.
+ */
+export function requeueClip(person: string, batch: string, n: number): void {
+  queueClip(person, batch, n, mtime(path.join(clipDir(person, batch, n), 'clip.mp4')));
 }
 
 function queueFiles(): string[] {
