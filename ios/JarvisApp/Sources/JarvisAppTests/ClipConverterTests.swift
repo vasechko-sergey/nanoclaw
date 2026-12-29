@@ -71,6 +71,42 @@ final class ClipConverterTests: XCTestCase {
         }
     }
 
+    // MARK: – What AVFoundation would end the app for
+
+    func test_noSizeAndNoLength_areRefusedBeforeAVFoundationSeesThem() {
+        let none = CGAffineTransform.identity
+        for bad in [CGSize.zero, CGSize(width: 1280, height: 0), CGSize(width: 1, height: 1), CGSize(width: CGFloat.nan, height: 720),
+                    CGSize(width: CGFloat.infinity, height: 720)] {
+            XCTAssertNil(ClipConverter.renderSize(natural: bad, turn: none), "\(bad)")
+        }
+        XCTAssertNil(ClipConverter.renderSize(natural: CGSize(width: 1280, height: 720), turn: CGAffineTransform(scaleX: 0, y: 0)))
+        XCTAssertEqual(ClipConverter.renderSize(natural: CGSize(width: 1920, height: 1080), turn: none), CGSize(width: 1280, height: 720))
+        for bad in [0, -1, Double.nan, .infinity] { XCTAssertFalse(ClipConverter.usable(seconds: bad), "\(bad)") }
+        XCTAssertTrue(ClipConverter.usable(seconds: 0.5))
+    }
+
+    func test_emptyCutOffAndSoundOnlyFiles_areErrorsAndNoMore() async throws {
+        let empty = dir.appendingPathComponent("empty.mov"), cut = dir.appendingPathComponent("cut.mov")
+        let sound = dir.appendingPathComponent("sound.caf"), target = dir.appendingPathComponent("t.mp4")
+        try Data().write(to: empty)
+        try await TinyVideo.make(at: cut)
+        let whole = try Data(contentsOf: cut)
+        try whole.prefix(whole.count / 2).write(to: cut)
+        do {
+            let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!
+            let file = try AVAudioFile(forWriting: sound, settings: format.settings)
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4410)!
+            buffer.frameLength = 4410
+            try file.write(from: buffer)
+        }
+        for source in [empty, cut, sound] {
+            do {
+                _ = try await ClipConverter.convert(source, to: target)
+                XCTFail("\(source.lastPathComponent) was converted")
+            } catch {}
+        }
+    }
+
     func test_smallClip_isNotMadeBigger() async throws {
         let source = dir.appendingPathComponent("a.mov"), target = dir.appendingPathComponent("a.mp4")
         try await TinyVideo.make(at: source, width: 640, height: 480, hdr: false, turned: false)

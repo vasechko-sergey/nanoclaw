@@ -24,6 +24,21 @@ enum ClipConverter {
     private static let side: CGFloat = 720  // the short one
     private static let fps: Int32 = 15      // the service looks at 5 a second
 
+    /// The picture as written: upright, `side` on the short side, even numbers. Nil when the file does not give
+    /// a picture that can be written: AVFoundation ends the app, not the call, on a size of 0.
+    static func renderSize(natural: CGSize, turn: CGAffineTransform) -> CGSize? {
+        let shown = CGRect(origin: .zero, size: natural).applying(turn)
+        guard shown.width.isFinite, shown.height.isFinite, shown.width >= 2, shown.height >= 2 else { return nil }
+        let k = scale(shown)
+        let size = CGSize(width: (shown.width * k / 2).rounded() * 2, height: (shown.height * k / 2).rounded() * 2)
+        return size.width >= 2 && size.height >= 2 ? size : nil
+    }
+
+    private static func scale(_ shown: CGRect) -> CGFloat { min(1, side / min(shown.width, shown.height)) }
+
+    /// A length that is a number above 0. `bitRate` would end the app on one that is not a number.
+    static func usable(seconds: Double) -> Bool { seconds.isFinite && seconds > 0 }
+
     static func facts(of url: URL) async throws -> Facts {
         let asset = AVURLAsset(url: url)
         guard try await !asset.loadTracks(withMediaType: .video).isEmpty else { throw Failure.noVideo }
@@ -53,9 +68,9 @@ enum ClipConverter {
         let (natural, turn) = try await track.load(.naturalSize, .preferredTransform)
         let duration = try await asset.load(.duration)
 
+        guard usable(seconds: duration.seconds), let size = renderSize(natural: natural, turn: turn) else { throw Failure.noVideo }
         let shown = CGRect(origin: .zero, size: natural).applying(turn)
-        let k = min(1, side / min(shown.width, shown.height))
-        let size = CGSize(width: (shown.width * k / 2).rounded() * 2, height: (shown.height * k / 2).rounded() * 2)
+        let k = scale(shown)
         let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
         layer.setTransform(turn.concatenating(CGAffineTransform(translationX: -shown.minX, y: -shown.minY))
             .concatenating(CGAffineTransform(scaleX: k, y: k)), at: .zero)
@@ -76,10 +91,11 @@ enum ClipConverter {
         ])
         output.videoComposition = picture
         output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw Failure.noVideo }
         reader.add(output)
 
-        let writer = try AVAssetWriter(outputURL: target, fileType: .mp4)
-        nonisolated(unsafe) let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        nonisolated(unsafe) let writer = try AVAssetWriter(outputURL: target, fileType: .mp4)
+        let settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: Int(size.width),
             AVVideoHeightKey: Int(size.height),
@@ -94,12 +110,15 @@ enum ClipConverter {
                 AVVideoMaxKeyFrameIntervalDurationKey: 2,
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
             ],
-        ])
+        ]
+        guard writer.canApply(outputSettings: settings, forMediaType: .video) else { throw Failure.noVideo }
+        nonisolated(unsafe) let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = false
+        guard writer.canAdd(input) else { throw Failure.noVideo }
         writer.add(input)
 
         guard reader.startReading() else { throw reader.error ?? Failure.noVideo }
-        guard writer.startWriting() else { throw writer.error ?? Failure.noVideo }
+        guard writer.startWriting(), writer.status == .writing else { throw writer.error ?? Failure.noVideo }
         writer.startSession(atSourceTime: .zero)
         let queue = DispatchQueue(label: "form-clip")
         let end = End(on: queue)
@@ -107,10 +126,12 @@ enum ClipConverter {
             await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
                 queue.sync {
                     end.arm {
-                        input.markAsFinished()
+                        // A writer that failed takes no more calls.
+                        if writer.status == .writing { input.markAsFinished() }
                         done.resume()
                     }
                     guard !end.came else { return }     // cancelled before it began
+                    guard writer.status == .writing else { return end.now() }
                     input.requestMediaDataWhenReady(on: queue) {
                         while !end.came && input.isReadyForMoreMediaData {
                             guard !end.cancelled, let frame = output.copyNextSampleBuffer(), input.append(frame) else {
@@ -131,6 +152,7 @@ enum ClipConverter {
             try Task.checkCancellation()
             throw reader.error ?? writer.error ?? Failure.noVideo
         }
+        guard writer.status == .writing else { throw writer.error ?? Failure.noVideo }
         await writer.finishWriting()
         guard writer.status == .completed else { throw writer.error ?? Failure.noVideo }
 

@@ -53,11 +53,11 @@ final class FormSenderTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
-    private func makeSender(token: String? = "t", convert: FormSender.Convert? = nil) -> FormSender {
+    private func makeSender(token: String? = "t", settle: Duration = .zero, convert: FormSender.Convert? = nil) -> FormSender {
         FormSender(store: store, files: files, uploads: uploads, convert: convert ?? { _, small in
             try Data("small".utf8).write(to: small)
             return ClipConverter.Small(sha256: "s", bytes: 5)
-        }, token: { token })
+        }, token: { token }, settle: settle)
     }
 
     private func drafts(_ n: Int) throws -> [ClipDraft] {
@@ -432,5 +432,95 @@ final class FormSenderTests: XCTestCase {
         XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
         ScreenAwake.set(false, for: "workout")
         XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+    }
+
+    // MARK: – A clip that ends the process
+
+    private final class Calls { var names: [String] = [] }
+
+    /// Never returns for the named clip: the app died while it was made small.
+    private func dies(on name: String, _ calls: Calls) -> FormSender.Convert {
+        { original, small in
+            calls.names.append(original.lastPathComponent)
+            if original.lastPathComponent == name { try await Task.sleep(for: .seconds(600)) }
+            try Data("small".utf8).write(to: small)
+            return ClipConverter.Small(sha256: "s", bytes: 5)
+        }
+    }
+
+    /// The first life of the app: the batch is sent and the named clip is in work when it ends.
+    private func firstLife(of clips: Int, dyingOn name: String) async throws {
+        let calls = Calls(), sender = makeSender(convert: dies(on: name, calls))
+        sender.cameToFront()
+        try sender.send(drafts(clips), text: "", at: date)
+        await until("in work") { calls.names.contains(name) }
+    }
+
+    func test_theAttemptIsStored_beforeTheConversionBegins() async throws {
+        try await firstLife(of: 1, dyingOn: "1.mov")
+        XCTAssertEqual(batch?.clips[0].converting, true)
+    }
+
+    func test_afterADeath_theClipIsTriedOnceMore_butNotAtOnce_andTheOthersGoFirst() async throws {
+        try await firstLife(of: 2, dyingOn: "1.mov")
+        let calls = Calls(), sender = makeSender(settle: .milliseconds(400), convert: dies(on: "none", calls))
+        XCTAssertEqual(batch?.clips[0].deaths, 1, "counted before anything else can start")
+        sender.cameToFront()
+        await sender.resume()
+        await until("the other one") { calls.names == ["2.mov"] }
+        XCTAssertEqual(batch?.clips[0].deaths, 1, "asking the system does not wipe the count")
+        await until("then the suspect") { calls.names == ["2.mov", "1.mov"] }
+        await until("small") { self.batch?.clips[0].state != .original }
+        XCTAssertNil(batch?.clips[0].converting)
+        XCTAssertNil(batch?.clips[0].deaths)
+    }
+
+    func test_afterASecondDeath_theClipFails_andRetryStartsTheCountAnew() async throws {
+        try await firstLife(of: 2, dyingOn: "1.mov")
+        let second = Calls(), again = makeSender(convert: dies(on: "1.mov", second))
+        again.cameToFront()
+        await until("tried once more") { second.names.contains("1.mov") }
+
+        let third = Calls(), sender = makeSender(convert: dies(on: "none", third))
+        sender.cameToFront()
+        await sender.resume()
+        XCTAssertEqual(batch?.clips[0].state, .failed)
+        await until("the other one is sent") { self.uploads.names.contains("\(self.id)/2") }
+        XCTAssertEqual(third.names, ["2.mov"], "the clip it died on twice is left alone")
+        uploads.onReply?("\(id)/open", .ok(have: []))
+        uploads.onReply?("\(id)/2", .ok(have: [2]))
+        XCTAssertEqual(batch?.line, FormBatch.Line(text: "Не отправлено 1.", retry: true))
+        sender.retry(id)
+        await until("at once") { third.names == ["2.mov", "1.mov"] }
+    }
+
+    /// A swipe away or an end in the background: the app has left the front first.
+    func test_leavingTheFront_takesTheMarkBack_atOnce() async throws {
+        let calls = Calls(), sender = makeSender(convert: dies(on: "1.mov", calls))
+        sender.cameToFront()
+        try sender.send(drafts(1), text: "", at: date)
+        await until("in work") { calls.names == ["1.mov"] }
+        sender.wentToBack()
+        XCTAssertNil(batch?.clips[0].converting, "no waiting: the process may end right here")
+        let next = Calls(), restarted = makeSender(settle: .seconds(60), convert: dies(on: "none", next))
+        restarted.cameToFront()
+        await until("no suspect") { next.names == ["1.mov"] }
+        XCTAssertNil(batch?.clips[0].deaths)
+    }
+
+    func test_anOrderlyFailure_leavesNoMark() async throws {
+        let sender = makeSender { _, _ in throw Broken() }
+        sender.cameToFront()
+        try sender.send(drafts(1), text: "", at: date)
+        await until("given up") { self.batch?.clips[0].state == .failed }
+        XCTAssertNil(batch?.clips[0].converting)
+        XCTAssertNil(batch?.clips[0].deaths)
+    }
+
+    func test_aRowOfTheEarlierBuild_isRead() throws {
+        let old = #"{"n":1,"shotAt":0,"duration":10,"file":"1.mov","state":"original","tries":0}"#
+        let clip = try JSONDecoder().decode(FormBatch.Clip.self, from: Data(old.utf8))
+        XCTAssertNil(clip.converting)
+        XCTAssertNil(clip.deaths)
     }
 }

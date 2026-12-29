@@ -19,15 +19,21 @@ final class FormSender {
     private var offline = false
     private var interrupted = false     // the encoder was taken away: wait, do not try again at once
     private var observers: [NSObjectProtocol] = []
+    private var working: (id: String, n: Int)?  // the clip the mark in its row stands for
+    private let settle: Duration
+    private var settling: Task<Void, Never>?
+    private var settled = false         // the app has stood in the front long enough to risk a suspect clip
 
     init(store: ConversationStoreV2, files: FormFiles, uploads: FormUploads,
          convert: @escaping Convert = ClipConverter.convert,
-         token: @escaping () -> String? = { UserDefaults.standard.string(forKey: "bearerToken") }) {
+         token: @escaping () -> String? = { UserDefaults.standard.string(forKey: "bearerToken") },
+         settle: Duration = .seconds(20)) {
         self.store = store
         self.files = files
         self.uploads = uploads
         self.convert = convert
         self.token = token
+        self.settle = settle
         do {
             let rows = try store.formRows()
             for batch in rows.compactMap(\.batch) where !batch.isDone { batches[batch.id] = batch }
@@ -36,6 +42,8 @@ final class FormSender {
             // Not read is not empty: a sweep would take clips that are not sent.
             Log.warn(.outbox, "form batches not read: \(error)")
         }
+        // Here and not in `resume`: the news that the app is in front may come first and start the work.
+        for id in ids { change(id) { $0.foundMarks() } }
         uploads.onReply = { [weak self] in self?.got($0, $1) }
     }
 
@@ -111,12 +119,24 @@ final class FormSender {
     func cameToFront() {
         inFront = true
         interrupted = false
+        if !settled && settling == nil {
+            settling = Task { [weak self, settle] in
+                try? await Task.sleep(for: settle)
+                guard !Task.isCancelled, let self else { return }
+                settled = true
+                shrink()
+            }
+        }
         shrink()
     }
 
     /// The video encoder stops in the background. The clip in work starts over when the app is back.
     func wentToBack() {
         inFront = false
+        settling?.cancel()
+        settling = nil
+        // At once: the process may be ended before the cancelled work says anything.
+        unmark()
         work?.cancel()
     }
 
@@ -129,10 +149,14 @@ final class FormSender {
 
     private func shrink() {
         guard work == nil else { return }
-        guard inFront, !interrupted, let id = ids.first(where: { batches[$0]?.nextOriginal != nil }),
-              let clip = batches[id]?.nextOriginal else { return ScreenAwake.set(false, for: "clips") }
+        let held = !settled && settle > .zero
+        guard inFront, !interrupted, let id = ids.first(where: { batches[$0]?.nextOriginal(holdingSuspects: held) != nil }),
+              let clip = batches[id]?.nextOriginal(holdingSuspects: held) else { return ScreenAwake.set(false, for: "clips") }
         ScreenAwake.set(true, for: "clips")
         let original = files.original(clip, of: id), small = files.small(clip.n, of: id)
+        // On disk before the work: if the app dies in it, the next start knows on which clip.
+        change(id) { $0.converting(clip.n, true) }
+        working = (id, clip.n)
         work = Task {
             do {
                 let made = try await convert(original, small)
@@ -148,10 +172,16 @@ final class FormSender {
                     change(id) { $0.notShrunk(clip.n) }
                 }
             }
+            unmark()        // done, failed, cancelled or interrupted: the app lived through it
+            working = nil
             work = nil
             send(id)
             shrink()
         }
+    }
+
+    private func unmark() {
+        if let working { change(working.id) { $0.converting(working.n, false) } }
     }
 
     // MARK: – Sending

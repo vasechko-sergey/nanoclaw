@@ -16,6 +16,10 @@ struct FormBatch: Codable, Equatable {
         var sha256: String?     // of the small file, nil until there is one
         var state = State.original
         var tries = 0
+        /// Set while the clip is being made small. Found at a start of the app: the app died in the front during it.
+        var converting: Bool?
+        /// How often it did.
+        var deaths: Int?
     }
 
     /// Why nothing more is sent until the owner says so.
@@ -105,11 +109,31 @@ struct FormBatch: Codable, Equatable {
 
     // MARK: – Making small
 
-    var nextOriginal: Clip? { problem == nil ? clips.first { $0.state == .original } : nil }
+    var nextOriginal: Clip? { nextOriginal(holdingSuspects: false) }
+
+    /// A suspect is a clip the app has died on: it waits until the app has stood for a while.
+    func nextOriginal(holdingSuspects held: Bool) -> Clip? {
+        problem == nil ? clips.first { $0.state == .original && !(held && $0.deaths != nil) } : nil
+    }
+
+    mutating func converting(_ n: Int, _ on: Bool) { if let i = index(n) { clips[i].converting = on ? true : nil } }
+
+    /// At a start of the app: a mark still there means the app died, in the front, while it made this clip small.
+    /// The second time, the clip is given up like one that cannot be read.
+    mutating func foundMarks() {
+        for i in clips.indices where clips[i].converting == true {
+            clips[i].converting = nil
+            guard clips[i].state == .original else { continue }
+            clips[i].deaths = (clips[i].deaths ?? 0) + 1
+            if clips[i].deaths! >= 2 { clips[i].state = .failed }
+        }
+    }
 
     mutating func shrunk(_ n: Int, sha256: String) {
         guard let i = index(n) else { return }
         clips[i].sha256 = sha256
+        clips[i].converting = nil
+        clips[i].deaths = nil
         clips[i].tries = 0
         clips[i].state = .ready
     }
@@ -225,6 +249,7 @@ struct FormBatch: Codable, Equatable {
         opening = false     // a cancelled opening gives no answer
         for i in clips.indices where clips[i].state != .sent {
             clips[i].tries = 0
+            clips[i].deaths = nil
             clips[i].state = clips[i].sha256 == nil ? .original : .ready
         }
     }
