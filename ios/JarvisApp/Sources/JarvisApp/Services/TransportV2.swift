@@ -554,6 +554,7 @@ actor TransportV2 {
         let nanos = UInt64(ackTimeoutSeconds * 1_000_000_000)
         let task = Task { [weak self] in
             try? await Task.sleep(nanoseconds: nanos)
+            if Task.isCancelled { return }   // called off: not a timeout
             await self?.retryEnvelopeIfPending(id: id)
         }
         ackTasks[id] = task

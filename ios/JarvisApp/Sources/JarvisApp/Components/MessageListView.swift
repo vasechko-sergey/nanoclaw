@@ -207,11 +207,13 @@ struct MessageListView: UIViewRepresentable {
             // keeps its stale thumb (same problem the resume path handles). Diff
             // feedback against the previous map BEFORE replacing it, then
             // reconfigure the changed ids so `MessageRow` re-renders in place.
-            // A batch of clips changes its line and bar the same way.
+            // A batch of clips changes its line and bar the same way, and a row
+            // that was not sent gets its mark.
             let newById = Dictionary(parent.messages.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             var changedInPlace: [ChatListItem] = []
             for (id, newMsg) in newById {
-                if let old = messagesById[id], old.feedback != newMsg.feedback || old.formBatch != newMsg.formBatch {
+                if let old = messagesById[id], old.feedback != newMsg.feedback || old.formBatch != newMsg.formBatch
+                    || old.deliveryStatus != newMsg.deliveryStatus {
                     changedInPlace.append(.message(id))
                 }
             }

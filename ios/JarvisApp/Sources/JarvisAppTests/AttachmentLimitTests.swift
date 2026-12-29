@@ -168,6 +168,49 @@ final class AttachmentLimitTests: XCTestCase {
         await link.disconnect()
     }
 
+    // MARK: – The timer of an acknowledgement
+
+    func test_aTimerReplacedByANewOne_sendsNothing() async throws {
+        let (store, socket, link) = try transport()
+        try stored(store, "m", sizes: [mb])
+        try await link.handleAuthOk(lastSeenOutboundSeq: 0)
+        try await link.handleAuthOk(lastSeenOutboundSeq: 0)     // sends again, with a new timer
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(sentIds(socket), ["m", "m"])
+        XCTAssertEqual(try store.fetchById("m")?.status, .sending)
+        await link.disconnect()
+    }
+
+    func test_anAcknowledgedMessage_isNotSentAgain() async throws {
+        let (store, socket, link) = try transport()
+        try stored(store, "m", sizes: [mb])
+        try await link.handleAuthOk(lastSeenOutboundSeq: 0)
+        let ack = V2.Envelope(v: V2.protocolVersion, kind: .ack, type: .ack, id: UUID().uuidString, seq: nil,
+                              ts: ISO8601DateFormatter().string(from: Date()), payload: .ack(V2.Ack(id: "m", seq: 1)))
+        try await link.handleIncoming(try JSONEncoder().encode(ack))
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(sentIds(socket), ["m"])
+        XCTAssertEqual(try store.fetchById("m")?.status, .sent)
+    }
+
+    /// The row is on the screen when the guard marks it.
+    func test_aRowOnTheScreen_getsTheFailedMark() throws {
+        var message = ChatMessage.file("m1", role: .user,
+                                       info: FileInfo(name: "v.mov", size: 40_000_000, mimeType: "video/quicktime", url: nil, thumbnail: nil),
+                                       timestamp: Date())
+        message.deliveryStatus = .sending
+        func list(_ message: ChatMessage, _ version: Int) -> some View {
+            MessageListView(messages: [message], agentId: "payne", isBusy: false, messagesVersion: version,
+                            onImageTap: { _, _ in }, onFeedback: { _, _ in }, onActionTap: { _, _, _ in },
+                            onRetry: { _ in }, onMessageRead: { _ in }, onScrolledUpChange: { _ in }, scrollToBottomToken: 0)
+        }
+        let screen = HostedView(list(message, 0))
+        XCTAssertFalse(screen.labels.contains("Повторить отправку"), "\(screen.labels)")
+        message.deliveryStatus = .failed
+        screen.show(list(message, 1))
+        XCTAssertTrue(screen.labels.contains("Повторить отправку"), "\(screen.labels)")
+    }
+
     /// A document alone has no text row to carry the mark.
     func test_failedFileRow_saysSo_andOffersTheRetry() throws {
         var message = ChatMessage.file("m1", role: .user,
