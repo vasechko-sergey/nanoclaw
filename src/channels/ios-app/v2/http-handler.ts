@@ -19,6 +19,7 @@
 //                                    Bearer auth; token's platform_id only.
 //   POST /ios/reply              — lock-screen reply → user message to the
 //                                    token's agent session. Bearer auth.
+//   /ios/form/*                  — workout clips, see form-routes.ts. Bearer auth.
 //
 // Extracted into a standalone factory so tests can mount it on a stub
 // `http.Server` without spinning up the full adapter (which requires env
@@ -37,9 +38,11 @@ import { noteDeviceTz } from '../../../modules/person-tz/index.js';
 import { readEnvFile } from '../../../env.js';
 import { userMemoryRoot, userGlobalRoot } from '../../../user-memory.js';
 import { appendHealthHistory } from './health-ingest.js';
+import type { FormRoutes } from './form-routes.js';
 import { healthRequestsDir, isSafeRequestId, scanHealthRequestFiles } from './health-requests-scan.js';
 import { openHealthDb, readHealthDays, readNightPulse } from './health-db.js';
 import type { HealthRequestsStore } from './health-requests-store.js';
+import { readBody } from './http-body.js';
 import type { OutboundQueueRow } from './types.js';
 import { parseProfile } from './profiles.js';
 
@@ -88,6 +91,8 @@ export interface HttpHandlerDeps {
    * `GET /ios/image?slug=&sha=`. Absent → that route 404s (feature off).
    */
   imageCache?: ImageCache;
+  /** `/ios/form/*`, workout clips (form-routes.ts). Absent → 404. */
+  formRoutes?: FormRoutes;
   log: (msg: string, ctx?: Record<string, unknown>) => void;
   logWarn: (msg: string, ctx?: Record<string, unknown>) => void;
 }
@@ -99,6 +104,7 @@ export function createIosHttpHandler(deps: HttpHandlerDeps) {
     healthAgentFolder,
     getChannelSetup,
     imageCache,
+    formRoutes,
     listPending,
     defaultAgentSlug,
     routeReply,
@@ -123,22 +129,6 @@ export function createIosHttpHandler(deps: HttpHandlerDeps) {
     return resolveToken(auth.slice('Bearer '.length));
   };
 
-  const readBody = (req: http.IncomingMessage): Promise<string> =>
-    new Promise((resolve, reject) => {
-      let raw = '';
-      req.setEncoding('utf8');
-      req.on('data', (c) => {
-        raw += c;
-        // Guard: cap at ~2 MB so a misbehaving client can't OOM the host.
-        if (raw.length > 2_000_000) {
-          reject(new Error('body too large'));
-          req.destroy();
-        }
-      });
-      req.on('end', () => resolve(raw));
-      req.on('error', reject);
-    });
-
   return (req: http.IncomingMessage, res: http.ServerResponse): void => {
     const url = new URL(req.url ?? '/', 'http://localhost');
 
@@ -146,6 +136,16 @@ export function createIosHttpHandler(deps: HttpHandlerDeps) {
     // matches the legacy adapter's behavior.
     if (req.method === 'GET' && url.pathname === '/ios/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
+      return;
+    }
+
+    if (formRoutes && url.pathname.startsWith('/ios/form/')) {
+      const id = authIdentity(req);
+      if (!id) {
+        res.writeHead(401, { 'Content-Type': 'application/json' }).end('{"error":"unauthorized"}');
+        return;
+      }
+      formRoutes(req, res, url, id);
       return;
     }
 
