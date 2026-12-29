@@ -399,7 +399,7 @@ extension WorkoutView {
 
     func setIdleTimerDisabled(_ on: Bool) {
         #if canImport(UIKit)
-        UIApplication.shared.isIdleTimerDisabled = on
+        ScreenAwake.set(on, for: "workout")
         #endif
     }
 

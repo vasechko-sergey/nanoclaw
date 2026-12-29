@@ -1,3 +1,4 @@
+import Foundation
 import Network
 
 /// Текущий тип сетевого соединения для контекста агента ("wifi" / "cellular" / "offline").
@@ -5,6 +6,9 @@ import Network
 /// `WebSocketClient` для немедленного реконнекта на переключении wifi/cellular.
 final class ConnectivityMonitor {
     static let shared = ConnectivityMonitor()
+
+    /// Posted on the main queue each time the network comes or goes.
+    static let changed = Notification.Name("ConnectivityMonitor.changed")
 
     private let monitor = NWPathMonitor()
     private(set) var status = ""
@@ -26,6 +30,9 @@ final class ConnectivityMonitor {
                 self.status = "online"
             }
 
+            if (path.status == .satisfied) != (self.lastStatus == .satisfied) {
+                DispatchQueue.main.async { NotificationCenter.default.post(name: Self.changed, object: nil) }
+            }
             let transitionedToSatisfied = path.status == .satisfied && self.lastStatus != .satisfied
             self.lastStatus = path.status
             if transitionedToSatisfied {

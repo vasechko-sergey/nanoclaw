@@ -1,0 +1,247 @@
+import GRDB
+import XCTest
+@testable import Jarvis
+
+@MainActor
+final class FormSenderTests: XCTestCase {
+
+    /// The system in the test: remembers what it was given, answers when told to.
+    private final class Uploads: FormUploads {
+        var onReply: ((String, FormBatch.Reply) -> Void)?
+        var started: [(name: String, pause: TimeInterval)] = []
+        var cancelled: [String] = []
+        var still: Set<String> = []
+        var have = FormBatch.Reply.noAnswer
+        var asked = 0
+        func start(_ request: URLRequest, file: URL, name: String, after pause: TimeInterval) {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), name)
+            started.append((name, pause))
+        }
+        func running() async -> Set<String> { still }
+        func cancel(batch id: String) { cancelled.append(id) }
+        func ask(_ request: URLRequest) async -> FormBatch.Reply { asked += 1; return have }
+        var names: [String] { started.map(\.name) }
+    }
+
+    private struct Broken: Error {}
+    private let id = "2026-01-02-030405"
+    private var root: URL!
+    private var store: ConversationStoreV2!
+    private var uploads: Uploads!
+    private var files: FormFiles!
+    private var date: Date!
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        ChatImageStore.shared = ChatImageStore(baseURL: root.appendingPathComponent("thumbs"))
+        let dbq = try DatabaseQueue()
+        try Schema.migrate(dbq)
+        store = ConversationStoreV2(writer: dbq)
+        uploads = Uploads()
+        files = FormFiles(root: root.appendingPathComponent("clips"))
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd-HHmmss"
+        date = f.date(from: id)
+    }
+
+    override func tearDownWithError() throws {
+        ChatImageStore.shared = ChatImageStore(baseURL: ChatImageStore.defaultBaseURL())
+        ScreenAwake.set(false, for: "clips")
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func makeSender(token: String? = "t", convert: FormSender.Convert? = nil) -> FormSender {
+        FormSender(store: store, files: files, uploads: uploads, convert: convert ?? { _, small in
+            try Data("small".utf8).write(to: small)
+            return ClipConverter.Small(sha256: "s", bytes: 5)
+        }, token: { token })
+    }
+
+    private func drafts(_ n: Int) throws -> [ClipDraft] {
+        try (1...n).map { i in
+            let url = files.newDraft(ext: "mov")
+            try Data("clip \(i)".utf8).write(to: url)
+            // The later filmed comes first, as Photos may give them.
+            return ClipDraft(url: url, shotAt: Date(timeIntervalSince1970: Double(100 - i)), duration: 10, thumb: Data("thumb \(i)".utf8))
+        }
+    }
+
+    private var batch: FormBatch? { try? store.formBatches().first }
+    private func path(_ name: String) -> Bool {
+        FileManager.default.fileExists(atPath: root.appendingPathComponent("clips/\(id)/\(name)").path)
+    }
+
+    private func until(_ what: String, _ done: () -> Bool) async {
+        for _ in 0..<200 where !done() { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(done(), "\(what); \(String(describing: batch))")
+    }
+
+    func test_batch_isMadeSmall_opened_sent_andCleanedUp() async throws {
+        let sender = makeSender()
+        sender.cameToFront()
+        try sender.send(drafts(2), text: " спина ", at: date)
+        XCTAssertEqual(batch?.line.text, "Сжимаю: 0 из 2. Не закрывай приложение")
+        XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
+        await until("handed over") { self.uploads.started.count == 3 }
+
+        XCTAssertEqual(uploads.names, ["\(id)/open", "\(id)/1", "\(id)/2"], "the batch first, then its clips")
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        XCTAssertEqual(batch?.text, "спина")
+        XCTAssertEqual(batch?.clips.map(\.shotAt.timeIntervalSince1970), [98, 99], "in the order of filming")
+        XCTAssertNotNil(batch?.clips[0].thumb.flatMap { ChatImageStore.shared.bytes(sha: $0) })
+        XCTAssertEqual(batch?.line.text, "Отправляю: 0 из 2. Экран можно погасить")
+        XCTAssertFalse(path("1.mov"), "the original is not needed any more")
+        XCTAssertTrue(path("1.small.mp4"))
+
+        uploads.onReply?("\(id)/open", .ok(have: []))
+        uploads.onReply?("\(id)/1", .ok(have: [1]))
+        XCTAssertEqual(batch?.line.text, "Отправляю: 1 из 2. Экран можно погасить")
+        uploads.onReply?("\(id)/2", .ok(have: [1, 2]))
+        XCTAssertEqual(batch?.line.text, "Отправлено")
+        XCTAssertFalse(path(""), "the folder of the batch is gone")
+        XCTAssertEqual(uploads.started.count, 3)
+    }
+
+    func test_background_stopsTheWork_andTheClipStartsOver() async throws {
+        var calls = 0
+        let sender = makeSender { _, small in
+            calls += 1
+            if calls == 1 { try await Task.sleep(for: .seconds(60)) }
+            try Data("small".utf8).write(to: small)
+            return ClipConverter.Small(sha256: "s", bytes: 5)
+        }
+        sender.cameToFront()
+        try sender.send(drafts(1), text: "", at: date)
+        await until("started") { calls == 1 }
+        sender.wentToBack()
+        await until("screen may go dark") { !UIApplication.shared.isIdleTimerDisabled }
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(batch?.clips[0].tries, 0, "an interruption is no failure")
+        sender.cameToFront()
+        await until("handed over") { self.uploads.started.count == 2 }
+        XCTAssertEqual(calls, 2)
+    }
+
+    func test_clipThatCannotBeRead_doesNotHoldTheOthers() async throws {
+        let sender = makeSender { original, small in
+            if original.lastPathComponent == "1.mov" { throw Broken() }
+            try Data("small".utf8).write(to: small)
+            return ClipConverter.Small(sha256: "s", bytes: 5)
+        }
+        sender.cameToFront()
+        try sender.send(drafts(2), text: "", at: date)
+        await until("handed over") { self.uploads.started.count == 2 }
+        XCTAssertEqual(uploads.names, ["\(id)/open", "\(id)/2"])
+        uploads.onReply?("\(id)/open", .ok(have: []))
+        uploads.onReply?("\(id)/2", .ok(have: [2]))
+        XCTAssertEqual(batch?.line, FormBatch.Line(text: "Не отправлено 1.", retry: true))
+        XCTAssertTrue(path("1.mov"), "kept for «Повторить»")
+    }
+
+    func test_oldHost_stopsEverything_andRetryStartsAgain() async throws {
+        let sender = makeSender()
+        sender.cameToFront()
+        try sender.send(drafts(1), text: "", at: date)
+        await until("handed over") { self.uploads.started.count == 2 }
+        uploads.onReply?("\(id)/open", .status(404))
+        XCTAssertEqual(uploads.cancelled, [id])
+        XCTAssertEqual(batch?.line.text, "Сервер пока не принимает видео.")
+        sender.retry(id)
+        XCTAssertEqual(uploads.names.suffix(2), ["\(id)/open", "\(id)/1"])
+        XCTAssertEqual(batch?.line.text, "Отправляю: 0 из 1. Экран можно погасить")
+    }
+
+    func test_failedUpload_goesOutAgainAfterAPause() async throws {
+        let sender = makeSender()
+        sender.cameToFront()
+        try sender.send(drafts(1), text: "", at: date)
+        await until("handed over") { self.uploads.started.count == 2 }
+        uploads.onReply?("\(id)/open", .ok(have: []))
+        uploads.onReply?("\(id)/1", .status(502))
+        XCTAssertEqual(uploads.started.last?.name, "\(id)/1")
+        XCTAssertEqual(uploads.started.last?.pause, 10)
+    }
+
+    func test_noToken_isSaid() async throws {
+        let sender = makeSender(token: nil)
+        sender.cameToFront()
+        try sender.send(drafts(1), text: "", at: date)
+        await until("said") { self.batch?.problem == .token }
+        XCTAssertTrue(uploads.started.isEmpty)
+    }
+
+    func test_secondBatch_waitsForTheFirst_andHasItsOwnName() async throws {
+        var order: [String] = []
+        let sender = makeSender { original, small in
+            order.append(original.deletingLastPathComponent().lastPathComponent)
+            try Data("small".utf8).write(to: small)
+            return ClipConverter.Small(sha256: "s", bytes: 5)
+        }
+        sender.cameToFront()
+        try sender.send(drafts(2), text: "", at: date)
+        try sender.send(drafts(1), text: "", at: date)      // within the same second
+        await until("handed over") { self.uploads.started.count == 5 }
+        XCTAssertEqual(order, [id, id, "2026-01-02-030406"])
+    }
+
+    func test_restart_sendsOnlyWhatNeitherTheSystemNorTheHostHas() async throws {
+        let first = makeSender()
+        first.cameToFront()
+        try first.send(drafts(3), text: "", at: date)
+        await until("handed over") { self.uploads.started.count == 4 }
+        uploads.onReply?("\(id)/open", .ok(have: []))
+
+        uploads = Uploads()
+        uploads.still = ["\(id)/1"]
+        uploads.have = .ok(have: [2])
+        let second = makeSender()
+        await second.resume()
+        XCTAssertEqual(uploads.asked, 1)
+        XCTAssertEqual(uploads.names, ["\(id)/3"])
+        XCTAssertEqual(batch?.clips.map(\.state), [.sending, .sent, .sending])
+    }
+
+    func test_restart_whileMakingSmall_goesOn() async throws {
+        let first = makeSender()                             // never in front: nothing is made small
+        try first.send(drafts(1), text: "", at: date)
+        uploads = Uploads()
+        let second = makeSender()
+        await second.resume()
+        XCTAssertEqual(uploads.asked, 0)
+        XCTAssertTrue(uploads.started.isEmpty)
+        second.cameToFront()
+        await until("handed over") { self.uploads.started.count == 2 }
+    }
+
+    func test_messageThatIsGone_takesItsFilesAndUploadsWithIt() async throws {
+        let sender = makeSender()
+        sender.cameToFront()
+        try sender.send(drafts(2), text: "", at: date)
+        await until("handed over") { self.uploads.started.count == 3 }
+        XCTAssertTrue(try store.deleteMessage(id: "form-\(id)"))
+        uploads.onReply?("\(id)/1", .ok(have: [1]))
+        XCTAssertEqual(uploads.cancelled, [id])
+        XCTAssertFalse(path(""))
+    }
+
+    func test_network_isInTheLine() async throws {
+        let sender = makeSender()
+        sender.cameToFront()
+        sender.network(up: false)
+        try sender.send(drafts(1), text: "", at: date)
+        await until("handed over") { self.uploads.started.count == 2 }
+        XCTAssertEqual(batch?.line.text, "Нет сети. Отправлено 0 из 1, продолжу, когда появится")
+        sender.network(up: true)
+        XCTAssertEqual(batch?.line.text, "Отправляю: 0 из 1. Экран можно погасить")
+    }
+
+    func test_screen_staysOnWhileAnybodyNeedsIt() {
+        ScreenAwake.set(true, for: "workout")
+        ScreenAwake.set(true, for: "clips")
+        ScreenAwake.set(false, for: "clips")
+        XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
+        ScreenAwake.set(false, for: "workout")
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+    }
+}
